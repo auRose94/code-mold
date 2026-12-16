@@ -1,0 +1,22 @@
+# Training artifacts — big and reproducible
+data/checkpoint.pt
+data/checkpoint.pt.tmp
+data/model*.pt
+data/TRAINING_COMPLETE
+data/*.log
+data/book_*.txt
+data/corpus.txt
+data/code_corpus*.txt
+data/bpe-*.json
+data/final-tokenizer*.json
+data/gpucore.*
+gpucore.*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Small curated artifacts worth versioning (NOT ignored):
+# data/distilled_pairs.jsonl — the Qwen-distilled instruction pairs

@@ -1,0 +1,133 @@
+"""Pure functional core of the NCA-LM cell dynamics.
+
+Every function here is stateless: tensors in, tensors out. The model module
+composes these into a trainable ``nn.Module``; the tests exercise them
+directly so the dynamics can be verified independently of training.
+
+Field layout convention
+-----------------------
+A cell at position ``i`` perceives ``[self, 1-left, 2-left, ..., R-left]``
+concatenated along the feature axis. Positions left of the sequence start are
+zero-padded. The field is strictly causal: cell ``i`` never observes cells
+``j > i``, which is what makes next-token prediction well-defined and allows
+incremental generation.
+"""
+
+import math
+from typing import Sequence
+
+import torch
+import torch.nn.functional as F
+
+# Rule parameters, in application order: (w1, b1, w2, b2)
+RuleParams = Sequence[torch.Tensor]
+
+
+def causal_mha(x: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor,
+               wv: torch.Tensor, wo: torch.Tensor, n_heads: int) -> torch.Tensor:
+    """Causal multi-head self-attention over a full sequence. ``(B, L, D)``."""
+    B, L, D = x.shape
+    dh = D // n_heads
+    q = F.linear(x, wq).view(B, L, n_heads, dh).transpose(1, 2)
+    k = F.linear(x, wk).view(B, L, n_heads, dh).transpose(1, 2)
+    v = F.linear(x, wv).view(B, L, n_heads, dh).transpose(1, 2)
+    scores = q @ k.transpose(-2, -1) / math.sqrt(dh)
+    causal = torch.triu(torch.ones(L, L, dtype=torch.bool, device=x.device), 1)
+    scores = scores.masked_fill(causal, float("-inf"))
+    out = (scores.softmax(-1) @ v).transpose(1, 2).reshape(B, L, D)
+    return F.linear(out, wo)
+
+
+def causal_mha_cached(q_new: torch.Tensor, k_cache: torch.Tensor,
+                      v_cache: torch.Tensor, wo: torch.Tensor) -> torch.Tensor:
+    """Attend one query against a cached key/value history.
+
+    ``q_new``: ``(B, H, 1, dh)``; caches: ``(B, H, L, dh)`` including the
+    token's own k/v (caller appends before calling). Returns ``(B, 1, D)``.
+    """
+    H, dh = q_new.shape[1], q_new.shape[3]
+    scores = q_new @ k_cache.transpose(-2, -1) / math.sqrt(dh)  # (B, H, 1, L)
+    out = (scores.softmax(-1) @ v_cache)  # (B, H, 1, dh)
+    B = out.shape[0]
+    return F.linear(out.transpose(1, 2).reshape(B, 1, H * dh), wo)
+
+
+def build_causal_percept(states: torch.Tensor, radius: int) -> torch.Tensor:
+    """Assemble each cell's perception vector from a causal left window.
+
+    Args:
+        states: ``(B, L, D)`` cell states.
+        radius: number of left neighbours each cell perceives.
+
+    Returns:
+        ``(B, L, (radius + 1) * D)`` perception vectors.
+    """
+    B, L, D = states.shape
+    if radius < 0:
+        raise ValueError(f"radius must be >= 0, got {radius}")
+    # Pad `radius` zero rows at the start of the sequence axis, so that
+    # neighbour lookups before position 0 fall onto zeros.
+    padded = F.pad(states, (0, 0, radius, 0))  # (B, L + radius, D)
+    parts = []
+    for k in range(radius + 1):  # k=0 self, k=1..radius left neighbours
+        start = radius - k
+        parts.append(padded[:, start : start + L, :])
+    return torch.cat(parts, dim=-1)
+
+
+def mlp(percept: torch.Tensor, w1: torch.Tensor, b1: torch.Tensor,
+        w2: torch.Tensor, b2: torch.Tensor,
+        dropout: "torch.nn.Dropout | None" = None) -> torch.Tensor:
+    """Two-layer GELU MLP applied to perception vectors.
+
+    Optional dropout between the layers (NCA-style stochastic masking) —
+    only active in training mode.
+    """
+    hidden = F.gelu(F.linear(percept, w1, b1))
+    if dropout is not None:
+        hidden = dropout(hidden)
+    return F.linear(hidden, w2, b2)
+
+
+def step_field(states: torch.Tensor, radius: int, params: RuleParams,
+               dropout: "torch.nn.Dropout | None" = None) -> torch.Tensor:
+    """One synchronous update of the whole field (residual form).
+
+    ``s_i <- s_i + rule(percept_i)``
+    """
+    percept = build_causal_percept(states, radius)
+    delta = mlp(percept, *params, dropout=dropout)
+    return states + delta
+
+
+def settle(states: torch.Tensor, radius: int, params: RuleParams,
+           steps: int, dropout: "torch.nn.Dropout | None" = None) -> torch.Tensor:
+    """Evolve the field for `steps` timesteps."""
+    for _ in range(steps):
+        states = step_field(states, radius, params, dropout=dropout)
+    return states
+
+
+def readout(states: torch.Tensor, w_out: torch.Tensor,
+            b_out: torch.Tensor) -> torch.Tensor:
+    """Map settled cell states to next-token logits. ``(B, L, D) -> (B, L, V)``"""
+    return F.linear(states, w_out, b_out)
+
+
+def apply_repetition_penalty(logits: torch.Tensor, ids: torch.Tensor,
+                             penalty: float) -> torch.Tensor:
+    """Discourage tokens already present in ``ids`` (batch-aware).
+
+    Positive logits are divided by ``penalty`` and negative logits multiplied,
+    matching the standard (CTRL/HF) convention: both operations push the seen
+    token's probability down.
+    ``ids``: ``(B, L)`` history; ``logits``: ``(B, V)`` next-token logits.
+    """
+    if penalty == 1.0 or ids.numel() == 0:
+        return logits
+    B, V = logits.shape
+    mask = torch.zeros(B, V, dtype=torch.bool, device=logits.device)
+    mask.scatter_(1, ids, True)
+    seen = logits[mask]
+    logits[mask] = torch.where(seen > 0, seen / penalty, seen * penalty)
+    return logits

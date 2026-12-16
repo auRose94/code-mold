@@ -1,0 +1,228 @@
+"""Tests for the attention-hop field and the 3D wrapped-grid field."""
+
+import torch
+
+from nca_lm import core, core_attn, core_3d
+from nca_lm.model_2d_attn import NCA2DAttn_LM
+from nca_lm.model_3d import NCA3D_LM
+
+
+class TestAttentionPool:
+    def test_position_zero_attends_only_itself(self):
+        states = torch.randn(1, 5, 4)
+        g = torch.Generator().manual_seed(0)
+        wq = torch.randn(4, 4, generator=g)
+        wk = torch.randn(4, 4, generator=g)
+        wv = torch.randn(4, 4, generator=g)
+        pooled = core_attn.causal_attention_pool(states, wq, wk, wv)
+        v0 = torch.nn.functional.linear(states[0, 0], wv)
+        assert torch.allclose(pooled[0, 0], v0, atol=1e-6)
+
+    def test_shape(self):
+        states = torch.randn(2, 7, 6)
+        pooled = core_attn.causal_attention_pool(
+            states, torch.randn(6, 6), torch.randn(6, 6), torch.randn(6, 6))
+        assert pooled.shape == (2, 7, 6)
+
+    def test_causality(self):
+        torch.manual_seed(0)
+        states = torch.randn(1, 6, 4)
+        wq, wk, wv = (torch.randn(4, 4) for _ in range(3))  # drawn once
+        p_before = core_attn.causal_attention_pool(states, wq, wk, wv)
+        states2 = states.clone()
+        states2[0, 5] += 50.0
+        p_after = core_attn.causal_attention_pool(states2, wq, wk, wv)
+        assert torch.allclose(p_before[0, :5], p_after[0, :5], atol=1e-5)
+
+
+class TestNCA2DAttnModel:
+    def _scaled_model(self, vocab=19, d=12, hidden=16):
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=vocab, d_model=d, hidden=hidden,
+                         grid_width=4, n_steps=4)
+        with torch.no_grad():
+            m.w1.mul_(6.0)
+            m.w2.mul_(6.0)
+            m.w_out.mul_(2.0)
+        return m
+
+    def test_forward_shape(self):
+        m = NCA2DAttn_LM(vocab_size=37, d_model=16, hidden=16, grid_width=4,
+                         n_steps=3)
+        idx = torch.randint(0, 37, (2, 10))
+        assert m(idx).shape == (2, 10, 37)
+
+    def test_params_stay_small(self):
+        m = NCA2DAttn_LM(vocab_size=8192, d_model=128, hidden=128, grid_width=64,
+                         n_steps=16)
+        assert m.n_params < 2_600_000  # rule + 3 attn matrices + emb/readout
+
+    def test_incremental_generation_matches_batch(self):
+        m = self._scaled_model()
+        prompt = torch.randint(0, 19, (1, 6))
+        gen = m.generate(prompt, max_new_tokens=5, temperature=0)
+        assert torch.equal(gen[:, :6], prompt)
+        cur = prompt
+        for t in range(5):
+            with torch.no_grad():
+                full = m(cur)
+            assert int(full[0, -1].argmax()) == int(gen[0, 6 + t]), (
+                f"step {t}: batch != incremental")
+            cur = torch.cat([cur, gen[:, 6 + t: 7 + t]], dim=1)
+        assert torch.equal(cur, gen)
+
+    def test_batched_generation(self):
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=13, d_model=8, hidden=8, grid_width=3,
+                         n_steps=2)
+        prompt = torch.randint(0, 13, (2, 4))
+        gen = m.generate(prompt, max_new_tokens=3, temperature=0.9, top_k=5,
+                         seed=1)
+        assert gen.shape == (2, 7)
+
+
+class TestPercept3D:
+    """Grid W=4, H=2 (plane=8): cell 9 = (x=1, y=0, z=1); cell 12 = (0,1,1)."""
+
+    def slots(self, states, width, height, i):
+        p = core_3d.build_causal_percept_3d(states, width, height)
+        D = states.shape[-1]
+        return p[0, i].view(14, D)[:, 0].tolist()
+
+    def test_shape_and_slot_count(self):
+        s = torch.randn(2, 16, 3)
+        assert core_3d.build_causal_percept_3d(s, 4, 2).shape == (2, 16, 42)
+
+    def test_invalid_dims_raise(self):
+        try:
+            core_3d.build_causal_percept_3d(torch.randn(1, 4, 2), 0, 2)
+            assert False, "expected ValueError"
+        except ValueError:
+            pass
+
+    def test_cell9_row_edge_and_plane(self):
+        s = torch.arange(16, dtype=torch.float32).view(1, 16, 1)
+        # Cell 9 (x=1, y=0, z=1): left=8; up-* masked (y=0); plane slab rows
+        # y-1 masked; y=0 row -> 0, 1, 2; y+1 row -> 4, 5, 6.
+        assert self.slots(s, 4, 2, 9) == [9, 8, 0, 0, 0,
+                                          0, 0, 0, 0, 1, 2, 4, 5, 6]
+
+    def test_cell12_column_edge(self):
+        s = torch.arange(16, dtype=torch.float32).view(1, 16, 1)
+        # Cell 12 (x=0, y=1, z=1): left masked (x=0); up=8; up-right=9;
+        # plane: (dx=-1)*masked on x=0; (0,-1,-1)=0; (+1,-1,-1)=1; (0,0,-1)=4;
+        # (+1,0,-1)=5; y+1 masked (y=1=H-1).
+        assert self.slots(s, 4, 2, 12) == [12, 0, 0, 8, 9,
+                                           0, 0, 1, 0, 4, 5, 0, 0, 0]
+
+    def test_causality_last_cell_isolated(self):
+        torch.manual_seed(0)
+        s = torch.randn(1, 16, 3)
+        p_before = core_3d.build_causal_percept_3d(s, 4, 2)
+        s2 = s.clone()
+        s2[0, 15] += 100.0
+        p_after = core_3d.build_causal_percept_3d(s2, 4, 2)
+        # No cell can have 15 as a neighbor: percepts unchanged elsewhere.
+        assert torch.equal(p_before[0, :15], p_after[0, :15])
+        assert not torch.equal(p_before[0, 15], p_after[0, 15])
+
+
+class TestNCA3DModel:
+    def _scaled_model(self, vocab=19, d=12, hidden=16):
+        torch.manual_seed(0)
+        m = NCA3D_LM(vocab_size=vocab, d_model=d, hidden=hidden,
+                     grid_width=4, grid_height=2, n_steps=4)
+        with torch.no_grad():
+            m.w1.mul_(6.0)
+            m.w2.mul_(6.0)
+            m.w_out.mul_(2.0)
+        return m
+
+    def test_forward_shape(self):
+        m = NCA3D_LM(vocab_size=37, d_model=16, hidden=16, grid_width=4,
+                     grid_height=2, n_steps=3)
+        idx = torch.randint(0, 37, (2, 10))
+        assert m(idx).shape == (2, 10, 37)
+
+    def test_incremental_generation_matches_batch(self):
+        m = self._scaled_model()
+        prompt = torch.randint(0, 19, (1, 6))
+        gen = m.generate(prompt, max_new_tokens=5, temperature=0)
+        assert torch.equal(gen[:, :6], prompt)
+        cur = prompt
+        for t in range(5):
+            with torch.no_grad():
+                full = m(cur)
+            assert int(full[0, -1].argmax()) == int(gen[0, 6 + t]), (
+                f"step {t}: batch != incremental")
+            cur = torch.cat([cur, gen[:, 6 + t: 7 + t]], dim=1)
+        assert torch.equal(cur, gen)
+
+    def test_generation_wraps_across_plane_boundary(self):
+        # Prompt shorter than the plane (8) forces generated cells across
+        # z=0 -> z=1, exercising plane-slab perception during generation.
+        torch.manual_seed(0)
+        m = self._scaled_model(vocab=23)
+        prompt = torch.randint(0, 23, (1, 4))
+        gen = m.generate(prompt, max_new_tokens=6, temperature=0)
+        cur = prompt
+        for t in range(6):
+            with torch.no_grad():
+                full = m(cur)
+            assert int(full[0, -1].argmax()) == int(gen[0, 4 + t])
+            cur = torch.cat([cur, gen[:, 4 + t: 5 + t]], dim=1)
+
+    def test_batched_generation(self):
+        torch.manual_seed(0)
+        m = NCA3D_LM(vocab_size=13, d_model=8, hidden=8, grid_width=3,
+                     grid_height=2, n_steps=2)
+        prompt = torch.randint(0, 13, (2, 4))
+        gen = m.generate(prompt, max_new_tokens=3, temperature=0.9, top_k=5,
+                         seed=1)
+        assert gen.shape == (2, 7)
+
+
+class TestNCA3DAttnModel:
+    """The Phase-6 flagship: 3D perception + attention hop combined."""
+
+    def _scaled_model(self, vocab=19, d=12, hidden=16):
+        from nca_lm.model_3d_attn import NCA3DAttn_LM
+        torch.manual_seed(0)
+        m = NCA3DAttn_LM(vocab_size=vocab, d_model=d, hidden=hidden,
+                         grid_width=4, grid_height=2, n_steps=4)
+        with torch.no_grad():
+            m.w1.mul_(6.0)
+            m.w2.mul_(6.0)
+            m.w_out.mul_(2.0)
+        return m
+
+    def test_forward_shape(self):
+        from nca_lm.model_3d_attn import NCA3DAttn_LM
+        m = NCA3DAttn_LM(vocab_size=37, d_model=16, hidden=16, grid_width=4,
+                         grid_height=2, n_steps=3)
+        idx = torch.randint(0, 37, (2, 10))
+        assert m(idx).shape == (2, 10, 37)
+
+    def test_incremental_generation_matches_batch(self):
+        m = self._scaled_model()
+        prompt = torch.randint(0, 19, (1, 6))
+        gen = m.generate(prompt, max_new_tokens=5, temperature=0)
+        assert torch.equal(gen[:, :6], prompt)
+        cur = prompt
+        for t in range(5):
+            with torch.no_grad():
+                full = m(cur)
+            assert int(full[0, -1].argmax()) == int(gen[0, 6 + t]), (
+                f"step {t}: batch != incremental")
+            cur = torch.cat([cur, gen[:, 6 + t: 7 + t]], dim=1)
+        assert torch.equal(cur, gen)
+
+    def test_batched_generation(self):
+        from nca_lm.model_3d_attn import NCA3DAttn_LM
+        torch.manual_seed(0)
+        m = NCA3DAttn_LM(vocab_size=13, d_model=8, hidden=8, grid_width=3,
+                         grid_height=2, n_steps=2)
+        prompt = torch.randint(0, 13, (2, 4))
+        gen = m.generate(prompt, max_new_tokens=3, temperature=0.9, top_k=5,
+                         seed=1)
+        assert gen.shape == (2, 7)
