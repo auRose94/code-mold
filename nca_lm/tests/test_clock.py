@@ -116,3 +116,30 @@ def test_checkpointing_does_not_change_a_clocked_model():
     again.square().sum().backward()
     assert torch.allclose(plain, again, atol=1e-5)
     assert torch.allclose(expected, m.clock.grad, atol=1e-5)
+
+
+def test_a_sweep_of_a_clocked_checkpoint_keeps_its_clock():
+    import tsweep
+    cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4, "clock": 6}
+    swept = tsweep.build_model("field2d-attn", cfg, 3)
+    assert tuple(swept.clock.shape) == (6, 8) and swept.n_steps == 3
+    assert tsweep.build_model("field2d-attn", cfg | {"clock": 0}, 3).clock is None
+
+
+def test_a_readout_that_reads_the_clock_generates_what_its_forward_says():
+    m = _model(clock=6, clock_read=True)
+    with torch.no_grad():
+        m.clock.normal_(std=0.5)
+    x = torch.randint(0, 32, (1, 6))
+    out = m.generate(x, max_new_tokens=8, temperature=0.0, steps=3)
+    ids = x
+    for k in range(8):
+        nxt = m(ids, steps=3)[0, -1].argmax().reshape(1, 1)
+        assert out[0, 6 + k] == nxt[0, 0]
+        ids = torch.cat([ids, nxt], dim=1)
+    # the readout sees the depth as the step's clock vector, nothing more
+    states = torch.randn(2, 5, 8)
+    assert torch.allclose(m._out(states, 4) - m._out(states, 2),
+                          (m.clock[4] - m.clock[2]).expand(2, 5, 8))
+    assert torch.equal(_model(clock=6)._out(states, 4), states)
+    assert _model(clock=6).clock_read is False

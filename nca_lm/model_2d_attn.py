@@ -22,7 +22,8 @@ class NCA2DAttn_LM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 64, n_steps: int = 16, dropout: float = 0.0,
                  seed: int = 0, radius: int = 0, grad_checkpoint: bool = False,
-                 ckpt_segment: int = 1, clock: int = 0):
+                 ckpt_segment: int = 1, clock: int = 0,
+                 clock_read: bool = False):
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -61,6 +62,11 @@ class NCA2DAttn_LM(nn.Module):
         # and depth can only mean "more settled"; with it a step can know how
         # deep it is, which is what a depth that chooses *what* to say needs.
         # The last vector serves every step beyond ``clock``.
+        # ``clock_read``: the readout reads the settled state through the
+        # last step's clock vector too, so the depth that chose the answer
+        # is legible where the answer is written. Without it the clock
+        # reaches the readout only through what the rule made of it.
+        self.clock_read = clock_read
         self.clock = (nn.Parameter(torch.zeros(clock, d_model))
                       if clock > 0 else None)
 
@@ -95,6 +101,10 @@ class NCA2DAttn_LM(nn.Module):
                          *self.rule_params(), dropout=dropout)
         return states + delta
 
+    def _out(self, states: torch.Tensor, t: int) -> torch.Tensor:
+        """The settled states as the readout reads them after step ``t``."""
+        return self._read(states, t) if self.clock_read else states
+
     def forward(self, idx: torch.Tensor,
                 steps: int | None = None) -> torch.Tensor:
         """Teacher-forced next-token logits ``(B, L) -> (B, L, V)``.
@@ -110,7 +120,7 @@ class NCA2DAttn_LM(nn.Module):
             self._step, states, loops, self.dropout,
             self.ckpt_segment if self.grad_checkpoint and self.training
             and torch.is_grad_enabled() else 0)
-        return core.readout(states, self.w_out, self.b_out)
+        return core.readout(self._out(states, loops - 1), self.w_out, self.b_out)
 
     @torch.no_grad()
     def generate(self, prompt: torch.Tensor, max_new_tokens: int = 64,
@@ -161,7 +171,8 @@ class NCA2DAttn_LM(nn.Module):
             traj.append(self._step(traj[-1], None, k))
 
         for _ in range(max_new_tokens):
-            logits = core.readout(traj[-1], self.w_out, self.b_out)[:, -1]
+            logits = core.readout(self._out(traj[-1], depth - 1),
+                                  self.w_out, self.b_out)[:, -1]
             nxt = _sample_from(logits, idx, temperature, top_k,
                                repetition_penalty)
             if stop_t is not None and stop_t.numel() and bool(
@@ -176,8 +187,7 @@ class NCA2DAttn_LM(nn.Module):
                 ctx = self._read(torch.cat([traj[k - 1], new_traj[k - 1]], dim=1),
                                  k - 1)
                 percept2d = core_2d.build_causal_percept_2d(ctx, W)[:, -1:]
-                pooled = core_attn.causal_attention_pool(
-                    ctx, *self.attn_params())[:, -1:]
+                pooled = core_attn.causal_attention_pool(ctx, *self.attn_params())[:, -1:]
                 new_traj.append(new_traj[-1] + core.mlp(
                     torch.cat([percept2d, pooled], dim=-1),
                     *self.rule_params()))

@@ -575,6 +575,7 @@ def train(args):
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
             grad_checkpoint=args.grad_checkpoint, clock=args.clock,
+            clock_read=args.clock_read,
         )
     elif args.arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
@@ -593,6 +594,7 @@ def train(args):
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
             grad_checkpoint=args.grad_checkpoint, clock=args.clock,
+            clock_read=args.clock_read,
             heads=head_names,
             tiers=args.tiers or max(2, len(band_gardens)),
             head_kind=args.head_kind,
@@ -1002,6 +1004,10 @@ if __name__ == "__main__":
                         "first STEPS steps (0 = none). Without it the rule "
                         "is the same at every step, so depth can only mean "
                         "'more settled'")
+    p.add_argument("--clock-read", action="store_true",
+                   help="field2d-attn: the readout reads the settled state "
+                        "through the last step's clock vector too, so the "
+                        "depth is legible where the answer is written")
     p.add_argument("--experts", type=int, default=8,
                    help="field2d-attn-moe: experts behind the rule's router")
     p.add_argument("--top-k", type=int, default=1,

@@ -41,7 +41,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             grid_width=cfg.get("grid_width", 64),
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
-            clock=cfg.get("clock", 0),
+            clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
         )
     elif arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
@@ -61,7 +61,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             grid_width=cfg.get("grid_width", 64),
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
-            clock=cfg.get("clock", 0),
+            clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
             heads=[h for h in cfg.get("heads", "").split(",") if h] or list(HEADS),
             tiers=cfg.get("tiers", 0) or 2,
             head_kind=cfg.get("head_kind", "brier"),

@@ -51,13 +51,22 @@ def build_model(arch: str, cfg: dict, n_steps: int):
     if arch == "field2d-attn":
         from nca_lm.model_2d_attn import NCA2DAttn_LM
         return NCA2DAttn_LM(vocab_size=vocab, n_steps=n_steps,
-                            grid_width=cfg.get("grid_width", 64), **kw)
+                            grid_width=cfg.get("grid_width", 64),
+                            clock=cfg.get("clock", 0),
+                            clock_read=cfg.get("clock_read", False), **kw)
     if arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
         return NCA2DAttnMoE_LM(vocab_size=vocab, n_steps=n_steps,
                                grid_width=cfg.get("grid_width", 64),
                                experts=cfg.get("experts", 8),
                                top_k=cfg.get("top_k", 1), **kw)
+    if arch == "field2d-attn-jev":
+        from nca_lm.model_2d_attn_jev import HEADS, NCA2DAttnJev_LM
+        return NCA2DAttnJev_LM(
+            vocab_size=vocab, n_steps=n_steps, grid_width=cfg.get("grid_width", 64),
+            clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
+            heads=[h for h in cfg.get("heads", "").split(",") if h] or list(HEADS),
+            tiers=cfg.get("tiers", 0) or 2, head_kind=cfg.get("head_kind", "brier"), **kw)
     if arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         return NCA3D_LM(vocab_size=vocab, n_steps=n_steps,

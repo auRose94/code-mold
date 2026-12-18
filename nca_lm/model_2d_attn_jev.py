@@ -27,12 +27,13 @@ class NCA2DAttnJev_LM(NCA2DAttn_LM):
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 64, n_steps: int = 16, dropout: float = 0.0,
                  seed: int = 0, grad_checkpoint: bool = False,
-                 ckpt_segment: int = 1, clock: int = 0, heads=HEADS,
-                 tiers: int = 2, head_kind: str = "brier"):
+                 ckpt_segment: int = 1, clock: int = 0, clock_read: bool = False,
+                 heads=HEADS, tiers: int = 2, head_kind: str = "brier"):
         super().__init__(vocab_size=vocab_size, d_model=d_model, hidden=hidden,
                          grid_width=grid_width, n_steps=n_steps, dropout=dropout,
                          seed=seed, grad_checkpoint=grad_checkpoint,
-                         ckpt_segment=ckpt_segment, clock=clock)
+                         ckpt_segment=ckpt_segment, clock=clock,
+                         clock_read=clock_read)
         unknown = [name for name in heads if name not in HEADS]
         if unknown:
             raise ValueError(f"unknown heads {unknown}; choose from {HEADS}")
@@ -61,7 +62,8 @@ class NCA2DAttnJev_LM(NCA2DAttn_LM):
             self._step, self.emb(idx), loops, self.dropout,
             self.ckpt_segment if self.grad_checkpoint and self.training
             and torch.is_grad_enabled() else 0)
-        return core.readout(states, self.w_out, self.b_out), states
+        return (core.readout(self._out(states, loops - 1), self.w_out, self.b_out),
+                states)
 
     def forward(self, idx: torch.Tensor,
                 steps: int | None = None) -> torch.Tensor:
