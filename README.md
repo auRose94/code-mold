@@ -247,7 +247,15 @@ attempts, all at 2.2M on 320-token windows:
 `--band-loss-clamp N` caps what one position may add to a band's loss.
 Clamped positions get no gradient, so a deep anchor also stays silent
 until the shallower bands have settled the field there. Validation prints
-the capped mean and the runaway share next to the mean.
+the capped mean and the runaway share next to the mean. With the clamp the
+same fine-tune is stable — flat 3.2 train loss, no bad steps — and every
+band improves: T=64 lands within 4% of T=8 for 99.94% of positions. The
+runaways do not shrink (0.04–0.10% at T=64, 0.2–1% at T=128), as a hard
+clamp should, since those positions get no gradient at all;
+`--band-loss-tail` lets a capped position keep a small fraction of it.
+And a from-scratch run with the clamp survives where the earlier two died,
+because a non-finite gradient now skips its optimizer step instead of
+being applied.
 
 ## Data pipeline
 
@@ -333,7 +341,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 290 unit tests across all of the above, including an
+- `nca_lm/tests/` — 291 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
