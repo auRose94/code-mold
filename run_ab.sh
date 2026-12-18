@@ -48,6 +48,10 @@ AB_SAMPLING=${AB_SAMPLING:-inv}
 AB_EVAL_EVERY=${AB_EVAL_EVERY:-2000}
 AB_EVAL_WINDOWS=${AB_EVAL_WINDOWS:-512}
 AB_SAVE_EVERY=${AB_SAVE_EVERY:-1000}
+# No position may add more than this to a band's loss. Early in training a
+# deep band's loss is a few 1e5-nat outliers; unclamped, they poisoned the
+# first A/B within 200 steps.
+AB_CLAMP=${AB_CLAMP:-20}
 AB_EXTRA=${AB_EXTRA:-}
 
 arch_of() {
@@ -83,6 +87,7 @@ run_arm() {
     --tokenizer "$GARDEN/tokenizer.json" --vocab "$AB_VOCAB"
     --seq-len "$AB_SEQ" --batch "$AB_BATCH" --steps 8
     --multi-depth "$AB_BANDS" --band-sampling "$AB_SAMPLING"
+    --band-loss-clamp "$AB_CLAMP"
     --epochs "$AB_EPOCHS" --lr "$AB_LR" --dropout 0.0 --patience 1000000
     --eval-every "$AB_EVAL_EVERY" --eval-windows "$AB_EVAL_WINDOWS"
     --save-every "$AB_SAVE_EVERY"

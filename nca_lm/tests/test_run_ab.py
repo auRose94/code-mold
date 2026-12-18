@@ -56,7 +56,8 @@ def test_everything_else_is_identical(tmp_path):
     assert len(lines) == 1
     (line,) = lines
     for needle in ("--d-model 256", "--seq-len 1024", "--batch 4", "--steps 8",
-                   "--multi-depth 8,16,32", "--band-sampling inv", "--epochs 1",
+                   "--multi-depth 8,16,32", "--band-sampling inv",
+                   "--band-loss-clamp 20", "--epochs 1",
                    "--seed 0", "--dropout 0.0", "--eval-every 2000",
                    "--eval-windows 512", "--grad-checkpoint",
                    f"--shards-dir {tmp_path}/garden ",
