@@ -355,6 +355,8 @@ def train(args):
             seed=args.seed,
         )
     model.to(device)
+    if hasattr(model, "ckpt_segment"):
+        model.ckpt_segment = args.ckpt_segment
     arch_desc = {
         "attn": f"arch=attn loops={args.steps} heads=4",
         "field2d-attn": (f"arch=field2d-attn grid_width={args.grid_width} "
@@ -592,6 +594,10 @@ if __name__ == "__main__":
                    help="bitsandbytes AdamW8bit (smaller optimizer states)")
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="activation checkpointing (big models, small VRAM)")
+    p.add_argument("--ckpt-segment", type=int, default=1,
+                   help="with --grad-checkpoint: segments of this many settling "
+                        "steps are recomputed together, so fewer states are kept "
+                        "for a deep band")
     p.add_argument("--multi-depth", type=str, default=None,
                    help="comma-separated settling depths to anchor, e.g. "
                         "8,16,32 (depth-capable arches only)")

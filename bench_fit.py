@@ -46,6 +46,8 @@ def main():
     ap.add_argument("--iters", type=int, default=300)
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--ckpt-segment", type=int, default=1,
+                    help="with --grad-checkpoint: steps recomputed per segment")
     args = ap.parse_args()
 
     import bitsandbytes as bnb
@@ -59,13 +61,15 @@ def main():
            "dropout": 0.05, "seed": 0}
     model = tsweep.build_model(args.arch, cfg, args.steps).to(device)
     model.grad_checkpoint = args.grad_checkpoint
+    model.ckpt_segment = args.ckpt_segment
     model.train()
     n_params = sum(p.numel() for p in model.parameters())
     grid = (f"{args.grid_width}x{args.grid_height}x{args.grid_depth}x{args.grid_layers}"
             if args.arch == "field4d-attn" else f"{args.grid_width}x{args.grid_height}")
     print(f"arch={args.arch} D={args.d_model} H={args.hidden} params={n_params:,} "
           f"grid={grid} seq={args.seq_len} batch={args.batch} T={args.steps} "
-          f"grad_checkpoint={args.grad_checkpoint}", flush=True)
+          f"grad_checkpoint={args.grad_checkpoint} segment={args.ckpt_segment}",
+          flush=True)
 
     opt = bnb.optim.AdamW8bit(model.parameters(), lr=1e-4, weight_decay=0.01)
     torch.cuda.reset_peak_memory_stats()
@@ -103,7 +107,7 @@ def main():
         "arch": args.arch, "d_model": args.d_model, "hidden": args.hidden,
         "params": n_params, "seq_len": args.seq_len, "batch": args.batch,
         "steps": args.steps, "grad_checkpoint": args.grad_checkpoint,
-        "grid": grid,
+        "ckpt_segment": args.ckpt_segment, "grid": grid,
         "iters": args.iters,
         "median_s_per_step": round(statistics.median(steady), 4),
         "tokens_per_s": round(tok_s),

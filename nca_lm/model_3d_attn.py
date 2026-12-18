@@ -19,7 +19,8 @@ class NCA3DAttn_LM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 32, grid_height: int = 8, n_steps: int = 8,
                  dropout: float = 0.0, seed: int = 0, radius: int = 0,
-                 use_signal: bool = False, grad_checkpoint: bool = False):
+                 use_signal: bool = False, grad_checkpoint: bool = False,
+                 ckpt_segment: int = 1):
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -29,6 +30,7 @@ class NCA3DAttn_LM(nn.Module):
         self.arch = "field3d-attn"
         self.use_signal = use_signal
         self.grad_checkpoint = grad_checkpoint
+        self.ckpt_segment = ckpt_segment
 
         g = torch.Generator().manual_seed(seed)
         self.emb = nn.Embedding(vocab_size, d_model)
@@ -92,15 +94,12 @@ class NCA3DAttn_LM(nn.Module):
         states = self.emb(idx)
         if signal is not None:
             states = states + signal * self.err_vec
-        for _ in range(loops):
-            if self.grad_checkpoint and self.training \
-                    and torch.is_grad_enabled():
-                # Recompute activations in backward: ~4x activation savings
-                # for +33% compute — what makes billion-tier fit in 16GB.
-                states = torch.utils.checkpoint.checkpoint(
-                    self._step, states, self.dropout, use_reentrant=False)
-            else:
-                states = self._step(states, self.dropout)
+        # Recompute activations in backward (training only): what makes
+        # billion-tier shapes fit in 16 GB. One state is kept per segment.
+        states = core.settle_checkpointed(
+            self._step, states, loops, self.dropout,
+            self.ckpt_segment if self.grad_checkpoint and self.training
+            and torch.is_grad_enabled() else 0)
         return core.readout(states, self.w_out, self.b_out)
 
     @torch.no_grad()

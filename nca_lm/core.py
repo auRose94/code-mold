@@ -108,6 +108,34 @@ def settle(states: torch.Tensor, radius: int, params: RuleParams,
     return states
 
 
+def _plain_steps(step, states: torch.Tensor, n: int, dropout) -> torch.Tensor:
+    for _ in range(n):
+        states = step(states, dropout)
+    return states
+
+
+def settle_checkpointed(step, states: torch.Tensor, steps: int, dropout,
+                        segment: int) -> torch.Tensor:
+    """Evolve ``step(states)`` for ``steps`` timesteps under backprop.
+
+    ``segment`` 0 runs plain: backpropagation keeps every step's activations.
+    ``segment`` k >= 1 recomputes them instead. Autograd then keeps one state
+    per segment (the field entering it) and, during backward, one segment's
+    activations. k=1 is a checkpoint per step; for a deep band the kept
+    states then grow with the depth (T x B x L x D floats). k=4 keeps a
+    quarter of them for the same recomputation. The maths is unchanged.
+    """
+    if segment <= 0:
+        return _plain_steps(step, states, steps, dropout)
+    done = 0
+    while done < steps:
+        n = min(segment, steps - done)
+        states = torch.utils.checkpoint.checkpoint(
+            _plain_steps, step, states, n, dropout, use_reentrant=False)
+        done += n
+    return states
+
+
 def readout(states: torch.Tensor, w_out: torch.Tensor,
             b_out: torch.Tensor) -> torch.Tensor:
     """Map settled cell states to next-token logits. ``(B, L, D) -> (B, L, V)``"""

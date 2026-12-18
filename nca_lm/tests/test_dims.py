@@ -276,11 +276,26 @@ class TestXavierInit:
         assert loss.item() < 2.5 * math.log(256), loss.item()
 
 
+class TestSettleCheckpointed:
+    """core.settle_checkpointed: segments trade kept states for recomputation."""
+
+    @pytest.mark.parametrize("segment", [1, 2, 3, 7, 20])
+    def test_segments_do_not_change_the_maths(self, segment):
+        x = torch.randn(2, 3, requires_grad=True)
+        step = lambda s, dropout: s * 0.9 + 1.0
+        plain = core.settle_checkpointed(step, x, 7, None, 0)
+        got = core.settle_checkpointed(step, x, 7, None, segment)
+        assert torch.allclose(got, plain)
+        expected = torch.autograd.grad(plain.sum(), x, retain_graph=True)[0]
+        assert torch.allclose(torch.autograd.grad(got.sum(), x)[0], expected)
+
+
 class TestGradCheckpoint:
     """Checkpointing trades compute for memory; it must not change the maths."""
 
     @pytest.mark.parametrize("arch", ["field2d-attn", "field3d-attn", "field4d-attn"])
-    def test_same_logits_and_gradients_as_the_plain_forward(self, arch):
+    @pytest.mark.parametrize("segment", [1, 3])
+    def test_same_logits_and_gradients_as_the_plain_forward(self, arch, segment):
         import tsweep
         torch.manual_seed(0)
         cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4,
@@ -297,6 +312,7 @@ class TestGradCheckpoint:
 
         model.zero_grad()
         model.grad_checkpoint = True
+        model.ckpt_segment = segment
         recompute = model(x)
         recompute.square().sum().backward()
         assert torch.allclose(plain, recompute, atol=1e-5)
@@ -307,24 +323,47 @@ class TestGradCheckpoint:
             else:
                 assert torch.allclose(expected[n], p.grad, atol=1e-5), n
 
-    def test_ignored_outside_training(self):
-        """Evaluation and generation must not pay for recomputation."""
+    def _counting_model(self, n_steps=8):
         from nca_lm.model_2d_attn import NCA2DAttn_LM
         torch.manual_seed(0)
         m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
-                         n_steps=3, grad_checkpoint=True)
-        m.eval()
+                         n_steps=n_steps, grad_checkpoint=True)
         calls = []
         step = m._step
         m._step = lambda states, dropout: (calls.append(1), step(states, dropout))[1]
-        x = torch.randint(0, 32, (1, 16))
+        return m, calls
+
+    def test_ignored_outside_training(self):
+        """Evaluation and generation must not pay for recomputation."""
+        m, calls = self._counting_model()
+        m.eval()
         with torch.no_grad():
-            m(x)
+            m(torch.randint(0, 32, (1, 16)))
         # Each step ran exactly once: nothing is recomputed at evaluation.
         assert len(calls) == m.n_steps
 
         calls.clear()
         m.train()
-        m(x).square().sum().backward()
+        m(torch.randint(0, 32, (1, 16))).square().sum().backward()
         # In training every step runs once more, for its backward pass.
         assert len(calls) == 2 * m.n_steps
+
+    def test_segments_cover_every_step_once(self, monkeypatch):
+        """Eight steps in segments of 3: three segments (3, 3, 2), each run
+        once forward and once again in backward."""
+        import torch.utils.checkpoint
+        segments = []
+        real = torch.utils.checkpoint.checkpoint
+
+        def spy(function, step, states, n, dropout, use_reentrant):
+            segments.append(n)
+            return real(function, step, states, n, dropout,
+                        use_reentrant=use_reentrant)
+
+        monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", spy)
+        m, calls = self._counting_model(n_steps=8)
+        m.ckpt_segment = 3
+        m.train()
+        m(torch.randint(0, 32, (1, 16))).square().sum().backward()
+        assert segments == [3, 3, 2]
+        assert len(calls) == 2 * 8
