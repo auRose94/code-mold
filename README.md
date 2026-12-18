@@ -364,8 +364,24 @@ the user.
 that have the attention hop on equal terms: same garden, seed, schedule
 and band recipe, and the same *rule* parameter budget — which means a
 different hidden width per topology, because more perception slots means a
-narrower MLP (`nca_lm/shapes.py`). `bash run_ab.sh <garden> <work-dir>
---dry-run` prints the three commands.
+narrower MLP (`nca_lm/shapes.py`). One pass over 56M tokens of the code
+garden, 25M rule parameters each (42M with embeddings), three bands
+sampled ∝ 1/depth; capped perplexity over the whole holdout at the end of
+the pass:
+
+| topology | hidden width | T=8 | T=16 | T=32 |
+|---|---|---|---|---|
+| **2D + hop** | 13,952 | **29.2** | **29.2** | **29.8** |
+| 3D + hop | 6,080 | 37.2 | 37.2 | 41.2 |
+| 4D + hop | 2,240 | 89.3 | 89.7 | 91.2 |
+
+With the hop already giving every cell its whole past, a further
+neighbourhood dimension buys no reach and pays for itself out of the MLP:
+3D costs 27% and 4D costs 3x at T=8. It also costs robustness. Read at
+T=64, twice past the deepest anchor, the 2D field has 0.28% runaways and
+the growth gate above catches all 724 of them; the 3D field has 3.7%, and
+even an oracle told where they are reads 44 against its own 36 at T=32.
+`bash run_ab.sh <garden> <work-dir> --dry-run` prints the three commands.
 
 ## Training as a service
 
@@ -469,8 +485,9 @@ growing — at a 1.3x perplexity cost, and only for ~70 steps.
 - **Billion-tier.** Measured on a 16 GB RTX 5060 Ti: with the code
   garden's 32K vocabulary a 1.14B field leaves ~2 GB for everything beyond
   weights, gradients and optimizer state — batch 2 at T=8 with no margin,
-  and no deeper band fits. Shapes around 0.7B run at 960–1,175 tokens/s
-  with room for bands to T=32. A true 1B multi-band run wants a larger
-  card.
+  and no deeper band fits. The shape that fits and won the A/B is the 2D
+  field with the hop at D=2048, H=38,912: 558M rule parameters, 705M with
+  embeddings, 1,210 tokens/s at T=8 (622 at T=16, 310 at T=32) in 9.9 GB.
+  A true 1B multi-band run wants a larger card.
 - **Chemistry-kernel rules** (multiple species, transport, decay,
   refractory gates) — speculative, and the most alien thing on this list.
