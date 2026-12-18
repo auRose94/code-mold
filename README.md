@@ -227,17 +227,19 @@ and `python3 plot_tsweep.py`; results live in `data/tsweep-fine.json`,
 **Deeper anchors.** What does it take to push the plateau past T=90? All at
 2.2M on 320-token windows. Perplexities below are the *capped* ones on the
 standard validation slice — no position counts for more than 50 nats — with
-the share of positions that run away:
+the share of positions that run away. Each fine-tune is ten epochs at lr 1e-4
+with one band per step sampled ∝ 1/depth:
 
-| model | T=8 | T=32 | T=64 | T=96 | T=128 | T=192 |
-|---|---|---|---|---|---|---|
-| 3-band baseline | 16.2 | 15.8 | 16.3 / 0.006% | 20.6 / 0.30% | 55.5 / 1.95% | 3.4M / 24% |
-| → five octaves, unclamped | 15.9 | 15.9 | 16.3 / 0.02% | 18.4 / 0.20% | 22.7 / 0.49% | 115 / 3.4% |
-| → five octaves, clamped | 16.3 | 16.3 | 16.7 / 0.014% | 19.3 / 0.19% | 35.8 / 1.25% | 7057 / 11.5% |
-| → five octaves, clamped + tail | **15.3** | **15.3** | **15.5** / 0.011% | **16.7** / 0.11% | **18.8** / 0.27% | **52** / 2.1% |
-| five octaves from scratch, clamped | 30.3 | 30.3 | 31.3 / 0.07% | 33.0 / 0.15% | 37.0 / 0.35% | 58 / 1.2% |
+| model | T=8 | T=32 | T=64 | T=96 | T=128 | T=192 | T=256 |
+|---|---|---|---|---|---|---|---|
+| single band, T=8 | 13.2 | | | | | | |
+| 3-band baseline | 16.2 | 15.8 | 16.3 / 0.006% | 20.6 / 0.30% | 55.5 / 1.95% | | |
+| → five octaves, clamped | 16.3 | 16.3 | 16.7 / 0.014% | 19.3 / 0.19% | 35.8 / 1.25% | 7057 / 11.5% | |
+| → five octaves, clamped + tail | 15.3 | 15.3 | 15.5 / 0.011% | 16.7 / 0.11% | 18.8 / 0.27% | 52 / 2.1% | 3040 / 10% |
+| five octaves from scratch, clamped + tail | 16.0 | 16.0 | 16.1 / 0.005% | 16.2 / 0.010% | 16.4 / 0.033% | 16.7 / 0.033% | 17.1 / 0.033% |
+| **T=8 alone → three bands → five octaves, tail** | **12.8** | **13.1** | **13.2 / 0.002%** | **13.6 / 0.004%** | **14.2 / 0.004%** | **16.2 / 0.007%** | **19.8 / 0.013%** |
 
-- *Every octave from scratch* (`--multi-depth 8,16,32,64,128
+- *Every octave from scratch, unguarded* (`--multi-depth 8,16,32,64,128
   --band-sampling inv`: one band per step with probability ∝ 1/depth, so
   five octaves cost 2.6x a single band instead of 31x): **diverges.** An
   untrained rule amplifies ~1.47x per step, so a 128-step band is 10^21
@@ -250,23 +252,31 @@ the share of positions that run away:
   T=96 (3.08 → 3.09 nats) while the **mean** goes 3.7 → 114,709: 0.31% of
   positions run away, to losses of 1e10, and their number roughly doubles
   every 8 steps. Unclamped, those positions are the entire gradient of a
-  deep band.
+  deep band — and the mean is a poor thing to select a checkpoint on.
+  Early stopping and checkpoint choice use the capped mean
+  (`train.py.model_score`); on the raw mean a from-scratch run stopped at
+  epoch 16 while every band was still improving, which is how it first
+  came out reading 30.
 - `--band-loss-clamp N` caps what one position may add to a band's loss,
   and a non-finite gradient now skips its optimizer step instead of being
-  applied. With both, the from-scratch run survives where the earlier two
-  died — and sits at 30 where the three-band models sit at 16, its deep
-  bands included. Early stopping and checkpoint choice use the capped
-  mean for the same reason (`train.py.model_score`): on the raw mean this
-  run stopped at epoch 16 while every band was still improving. With the
-  clamp in place, zero-initialising the rule is no help either: 41.3 at
+  applied. With both, the from-scratch run survives. A clamped position
+  gets no gradient, though, so nothing teaches the model to fix it:
+  fine-tuning the settled 3-band model onto five octaves reads 22.7 at
+  T=128 unclamped (it is stable too), 35.8 clamped. `--band-loss-tail F`
+  lets a capped position keep a fraction F of its gradient; with clamp 20
+  and tail 0.05 that fine-tune reads 18.8.
+- **The recipe: one band, then bands, then octaves, each a fine-tune with
+  the tail.** Bands from scratch cost 1.30x at the native depth, and so do
+  octaves: a T=8 model reads 13.2, the same model band-aligned reads 13.5
+  at T=8 and 14.2 at T=32, where three bands from scratch read 15.7 and
+  15.8. Carried on to five octaves it is the best model at every band
+  through T=192, reads *better* at T=8 than the one-band model it started
+  from, and keeps runaways to 0.004% at T=128. From scratch the five
+  octaves give the flattest field of all — 16.0 to 17.1 across T=8 to
+  T=256 — at a worse level through T=192, and the one still holding at
+  T=256 (17.1 against 19.8).
+- Zero-initialising the rule is no help once the clamp is there: 41.3 at
   T=8 against 40.2 for standard init, three bands from scratch.
-- A clamped position gets no gradient, so nothing teaches the model to
-  fix it: the clamped fine-tune of the settled 3-band model onto five
-  octaves is the worst of the three at depth. `--band-loss-tail F` lets a
-  capped position keep a fraction F of its gradient instead. With clamp 20
-  and tail 0.05 that fine-tune is the best model at **every** band, the
-  shallow ones included, and moves the cliff out by about an octave:
-  16.7 at T=96 and 18.8 at T=128, where the baseline reads 20.6 and 55.5.
 
 **A readout gate.** A runaway is late, and it is visible. The positions
 that explode at T=128 are ordinary at T=32 — a median 2.95 nats, against
@@ -275,7 +285,7 @@ state's norm since a shallow band separates the two almost perfectly. So
 read out from the shallow band wherever the deep state has grown past a
 threshold. `depth_analysis.gate_stats` finds it on the sample and, when
 the sample splits cleanly, sets it halfway to the smallest runaway. For
-the tail fine-tune reading at T=128 on the standard slice:
+the clamped-plus-tail fine-tune of the 3-band model, read at T=128:
 
 | read at T=128 | capped perplexity | runaways |
 |---|---|---|
@@ -289,7 +299,9 @@ positions; on the 3-band baseline reading at T=128 the same gate takes
 55.5 to 23.2. Two limits. A runaway typically crosses the threshold only
 around step 100 of 128, so this guards a readout rather than ending the
 computation early. And it makes depth *safe*, not *useful*: even gated,
-T=128 reads worse than T=32 on windows T=32 can already span.
+T=128 reads worse than T=32 on windows T=32 can already span. A model
+taken through the whole recipe leaves the gate little to do — 0.004% of
+positions at T=128.
 
 ## Data pipeline
 

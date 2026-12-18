@@ -465,8 +465,8 @@ def _summary(name: str, r: dict) -> None:
     # The readout gate: the deep band alone, then read from the shallow band
     # wherever the deep state has grown since it.
     for key, g in r["native"].get("gate", {}).items():
-        if not g["hot"]:
-            continue
+        if not g["hot"] or g["hot_share"] > 0.5:
+            continue        # nothing to gate — or a band the model does not have
         gt = g["gate"]
         print(f"  gate {key:<9} deep {_fmt(g['deep']['capped_ppl'], 1)} -> "
               f"{_fmt(gt['gated']['capped_ppl'], 1)}  (told where: {_fmt(g['oracle']['capped_ppl'], 1)}; "
