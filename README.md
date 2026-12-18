@@ -224,38 +224,72 @@ Reproduce with `python3 tsweep.py`, `python3 depth_analysis.py --battery`
 and `python3 plot_tsweep.py`; results live in `data/tsweep-fine.json`,
 `data/tsweep-multiband*.json` and `data/depth-analysis.json`.
 
-**Deeper anchors.** What does it take to push the plateau past T=90? Three
-attempts, all at 2.2M on 320-token windows:
+**Deeper anchors.** What does it take to push the plateau past T=90? All at
+2.2M on 320-token windows. Perplexities below are the *capped* ones on the
+standard validation slice — no position counts for more than 50 nats — with
+the share of positions that run away:
+
+| model | T=8 | T=32 | T=64 | T=96 | T=128 | T=192 |
+|---|---|---|---|---|---|---|
+| 3-band baseline | 16.2 | 15.8 | 16.3 / 0.006% | 20.6 / 0.30% | 55.5 / 1.95% | 3.4M / 24% |
+| → five octaves, unclamped | 15.9 | 15.9 | 16.3 / 0.02% | 18.4 / 0.20% | 22.7 / 0.49% | 115 / 3.4% |
+| → five octaves, clamped | 16.3 | 16.3 | 16.7 / 0.014% | 19.3 / 0.19% | 35.8 / 1.25% | 7057 / 11.5% |
+| → five octaves, clamped + tail | **15.3** | **15.3** | **15.5** / 0.011% | **16.7** / 0.11% | **18.8** / 0.27% | **52** / 2.1% |
+| five octaves from scratch, clamped | 30.3 | 30.3 | 31.3 / 0.07% | 33.0 / 0.15% | 37.0 / 0.35% | 58 / 1.2% |
 
 - *Every octave from scratch* (`--multi-depth 8,16,32,64,128
-  --band-sampling inv`, one band per step with probability ∝ 1/depth, so
+  --band-sampling inv`: one band per step with probability ∝ 1/depth, so
   five octaves cost 2.6x a single band instead of 31x): **diverges.** An
   untrained rule amplifies ~1.47x per step, so a 128-step band is 10^21
   and the backward pass overflows — mean train loss 2.9e28 in epoch 1,
   NaN in epoch 2. Starting from the identity map instead
   (`--zero-init-rule`, the rule's last layer at zero) does not save it:
   as soon as the rule learns to move states the compounding is back.
-- *Fine-tuning the settled 3-band model onto five octaves:* the shallow
-  bands hold (T8 41.1 → 39.6), and T=64 and T=128 never leave the loss cap.
 - *The cliff is a tail event, not a phase transition.* On the trainer's
   validation set the 3-band model's **median** loss is flat from T=8 to
   T=96 (3.08 → 3.09 nats) while the **mean** goes 3.7 → 114,709: 0.31% of
   positions run away, to losses of 1e10, and their number roughly doubles
   every 8 steps. Unclamped, those positions are the entire gradient of a
-  deep band — which is the second bullet in one sentence.
+  deep band.
+- `--band-loss-clamp N` caps what one position may add to a band's loss,
+  and a non-finite gradient now skips its optimizer step instead of being
+  applied. With both, the from-scratch run survives where the earlier two
+  died — and sits at 30 where the three-band models sit at 16, its deep
+  bands included. Early stopping and checkpoint choice use the capped
+  mean for the same reason (`train.py.model_score`): on the raw mean this
+  run stopped at epoch 16 while every band was still improving. With the
+  clamp in place, zero-initialising the rule is no help either: 41.3 at
+  T=8 against 40.2 for standard init, three bands from scratch.
+- A clamped position gets no gradient, so nothing teaches the model to
+  fix it: the clamped fine-tune of the settled 3-band model onto five
+  octaves is the worst of the three at depth. `--band-loss-tail F` lets a
+  capped position keep a fraction F of its gradient instead. With clamp 20
+  and tail 0.05 that fine-tune is the best model at **every** band, the
+  shallow ones included, and moves the cliff out by about an octave:
+  16.7 at T=96 and 18.8 at T=128, where the baseline reads 20.6 and 55.5.
 
-`--band-loss-clamp N` caps what one position may add to a band's loss.
-Clamped positions get no gradient, so a deep anchor also stays silent
-until the shallower bands have settled the field there. Validation prints
-the capped mean and the runaway share next to the mean. With the clamp the
-same fine-tune is stable — flat 3.2 train loss, no bad steps — and every
-band improves: T=64 lands within 4% of T=8 for 99.94% of positions. The
-runaways do not shrink (0.04–0.10% at T=64, 0.2–1% at T=128), as a hard
-clamp should, since those positions get no gradient at all;
-`--band-loss-tail` lets a capped position keep a small fraction of it.
-And a from-scratch run with the clamp survives where the earlier two died,
-because a non-finite gradient now skips its optimizer step instead of
-being applied.
+**A readout gate.** A runaway is late, and it is visible. The positions
+that explode at T=128 are ordinary at T=32 — a median 2.95 nats, against
+1.61 for all positions — and a cell gets there by growing: the settled
+state's norm since a shallow band separates the two almost perfectly. So
+read out from the shallow band wherever the deep state has grown past a
+threshold. `depth_analysis.gate_stats` finds it on the sample and, when
+the sample splits cleanly, sets it halfway to the smallest runaway. For
+the tail fine-tune reading at T=128 on the standard slice:
+
+| read at T=128 | capped perplexity | runaways |
+|---|---|---|
+| the deep band alone | 18.8 | 0.27% |
+| **gated on growth since T=8** | **16.7** | 0.01% |
+| an oracle told where the runaways are | 16.6 | 0.00% |
+| the shallow band alone, T=32 | 15.3 | 0.00% |
+
+The gate misses 20 of 231 runaways and raises 9 false alarms in 84,000
+positions; on the 3-band baseline reading at T=128 the same gate takes
+55.5 to 23.2. Two limits. A runaway typically crosses the threshold only
+around step 100 of 128, so this guards a readout rather than ending the
+computation early. And it makes depth *safe*, not *useful*: even gated,
+T=128 reads worse than T=32 on windows T=32 can already span.
 
 ## Data pipeline
 
