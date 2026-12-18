@@ -84,6 +84,17 @@ def band_ppl_str(depths: list, losses: list) -> str:
         for d, v in zip(depths, losses))
 
 
+def model_score(results: list) -> float:
+    """What early stopping and checkpoint selection minimise.
+
+    The capped mean loss, averaged over bands. The raw mean of a deep
+    band is its runaways — a handful of positions at 1e6 nats outvote
+    every ordinary one — so minimising it picks the epoch where the tail
+    happened to be smallest and stops while the model is still improving.
+    """
+    return sum(r["capped"] for r in results) / len(results)
+
+
 def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0,
                tail: float = 0.0) -> torch.Tensor:
     """Mean next-token loss; with ``clamp`` (nats) no position counts for more.
@@ -588,12 +599,13 @@ def train(args):
         epoch_loss = total_loss / max(counted_steps, 1)
         steps_into_epoch = 0
         vals = [evaluate(d) for d in depth_list]
-        val_losses = [v["loss"] for v in vals]
-        val_loss = sum(val_losses) / len(val_losses)
+        val_loss = model_score(vals)
         report(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f} ", vals,
                f"  ({time.time()-t0:.0f}s)")
 
-        # Early stopping + best-checkpoint tracking (best_state on CPU).
+        # Early stopping + best-checkpoint tracking (best_state on CPU), on
+        # the capped score: a resumed run whose stored ``best_val`` is a raw
+        # mean simply records a new best on its first epoch.
         if val_loss < best_val - 1e-4:
             best_val = val_loss
             best_state = {k: v.detach().cpu().clone()

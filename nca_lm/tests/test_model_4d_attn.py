@@ -8,7 +8,8 @@ import torch.nn.functional as F
 from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
 from train import (DEPTH_CAPABLE, RUNAWAY_NATS, band_ppl_str, band_step,
-                   band_weights, clip_grad_norm_safe, parse_depths, token_loss)
+                   band_weights, clip_grad_norm_safe, model_score, parse_depths,
+                   token_loss)
 
 
 def small4d(**kw):
@@ -103,6 +104,14 @@ class TestParseDepthsAndWeights:
         assert band_ppl_str([8, 16], [math.log(50.0), math.log(49.5)]) == "T8:50.0  T16:49.5"
         assert band_ppl_str([None], [math.log(40.0)]) == "T*:40.0"
         assert band_ppl_str([8], [100.0]) == f"T8:{math.exp(20):.1f}"  # capped, no overflow
+
+    def test_model_score_is_not_moved_by_runaway_positions(self):
+        # A deep band's raw mean is its tail; selection must see the rest.
+        quiet = {"loss": math.log(40.0), "capped": math.log(40.0), "runaway": 0.0}
+        deep = {"loss": 1e6, "capped": math.log(50.0), "runaway": 0.001}
+        assert model_score([quiet]) == pytest.approx(math.log(40.0))
+        assert model_score([quiet, deep]) == pytest.approx(
+            (math.log(40.0) + math.log(50.0)) / 2)
 
     def test_token_loss_matches_cross_entropy_without_a_clamp(self):
         logits, y = torch.randn(2, 6, 5), torch.randint(0, 5, (2, 6))
