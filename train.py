@@ -533,6 +533,7 @@ def train(args):
             print(f"  skipped {steps_into_epoch} batches (resume)",
                   flush=True)
         total_loss = 0.0
+        counted_steps = 0
         epoch_batches = 0
         for x, y in dl_iter:
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
@@ -551,7 +552,11 @@ def train(args):
                 print(f"  step {step}: non-finite gradient (norm {grad_norm}), "
                       f"step skipped ({skipped_steps} so far)", flush=True)
             sched.step()
-            total_loss += loss
+            # A skipped step's loss is NaN by construction; it must not turn
+            # the epoch average into NaN.
+            if math.isfinite(loss):
+                total_loss += loss
+                counted_steps += 1
             step += 1
             epoch_batches += 1
             steps_into_epoch += 1
@@ -580,7 +585,7 @@ def train(args):
                        for d in depth_list]
                 report(f"  eval step {step:>6}  ", mid, f"  ({time.time()-t0:.0f}s)")
 
-        epoch_loss = total_loss / max(len(dl), 1)
+        epoch_loss = total_loss / max(counted_steps, 1)
         steps_into_epoch = 0
         vals = [evaluate(d) for d in depth_list]
         val_losses = [v["loss"] for v in vals]
