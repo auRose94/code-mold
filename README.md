@@ -170,6 +170,212 @@ Three pieces, all unit-tested and model-agnostic:
   (-0.1), errors are **salt** (-0.5). Advantages are reward minus a running
   EMA baseline; per-group normalization gives zero gradient in the all-salt
   cold start this model begins in.
+- **Facts** (`nca_lm/truth.py`): the same three answers for statements. A
+  `Fact` carries a true statement, the question it answers, and the
+  paraphrases and negations that count for and against it
+  (`nca_lm/facts/seed.jsonl` holds 23 to start). `verdict()` reads an
+  answer against the facts relevant to its context, and `rlvr_step` mixes
+  fact tasks with code tasks. The seed facts stand in for a set meant to be
+  written with the teacher and approved by hand before a run leans on them.
+
+## A routed rule
+
+`--arch field2d-attn-moe` swaps the one shared MLP for a set of them. Every
+cell routes its percept to the top `--top-k` of `--experts` experts at every
+step (`nca_lm/moe.py`: routing, the gathered expert apply, and a
+load-balancing term `E * sum(f_e * p_e`), joined to the loss at
+`--aux-weight` so no expert is left unused). `nca_lm/shapes.py` matches the
+rule-parameter budget against the dense field, so a dense and a routed rule
+can be compared at equal size. Wired into `train.py`, `generate.py`,
+`tsweep.py` and `bench_fit.py`; **not yet measured above toy scale** (the
+matched A/B is queued).
+
+## The dial: depth chooses how much to say
+
+A settling depth is chosen when you generate, so let it mean something:
+T=8 answers in one sentence, T=32 in four. The student never sees a tier
+name; only its depth says how much to answer.
+
+`nca_lm/tiers.py` builds a corpus to test the mechanism on its own: every
+question ("name things that are salty") is answered at 1, 2 and 4 sentences,
+the shorter answers being prefixes of the longer ones, and each tier becomes
+its own garden. `train.py --band-garden 8=DIR` anchors a band on its own
+garden. `nca_lm.tier_probe` asks held-out questions at every band, never
+naming a tier, and counts the sentences:
+
+```bash
+python3 -m nca_lm.tiers --out-dir data/tiers --prompts 20000
+python3 train.py --arch field2d-attn --band-garden 8=data/tiers/tier1 \
+    --band-garden 16=data/tiers/tier2 --band-garden 32=data/tiers/tier4 \
+    --multi-depth 8,16,32 --band-sampling uniform --band-readout ...
+python3 -m nca_lm.tier_probe data/tiers/model.pt --garden data/tiers
+```
+
+At this size (D=96, H=256, 30 epochs, about seven minutes on an iGPU) the
+field does not learn *which* things are salty, and that is not what is being
+measured. The length is. 200 held-out prompts per arm; sentences said, and
+how often exactly the taught count:
+
+| arm | T=8 (taught 1) | T=16 (taught 2) | T=32 (taught 4) |
+|---|---|---|---|
+| plain | 1.00, 100% | 3.45, 13.5% | 3.60, 4.5% |
+| `--clock 32` | 1.00, 100% | 1.74, 3.0% | 2.86, 20.5% |
+| `--clock 32 --clock-read` | 1.00, 100% | 1.08, 5.0% | 1.41, 0% |
+| `--band-readout` | 1.00, 100% | 2.73, 25.0% | 5.56, 0.5% |
+| `--band-readout --band-sampling uniform` | 1.00, 100% | 2.69, 47.0% | 5.72, 9.0% |
+
+What the arms say:
+
+- **Depth alone is not a dial.** Without a clock the rule is the same at
+  every step and depth can only mean "more settled". That buys one step —
+  one sentence at T=8, 100% of the time — and then nothing: T=16 and T=32
+  read alike to two decimals on every tier's holdout.
+- **A clock read by the rule alone separates early from late, not 16 from
+  32.** The learned vectors for steps 8 and 16 sit 0.40 apart; those for 16
+  and 32 sit 0.17 apart and point the same way. Length moves monotonically
+  with depth (1.00 → 1.74 → 2.86), and the bands blur.
+- **Showing the clock to the readout does not help**, and it kept the deep
+  band's rare runaways alive (uncapped validation perplexity 13–150 over the
+  last ten epochs, where the other arms settle to 2.0). A constant per-depth
+  bias cannot say "stop after the *k*-th sentence, where *k* is the band's".
+- **A readout per band is the first thing that gives the bands different
+  policies.** Each band then reads its own tier best on the cross perplexity
+  matrix, which no shared readout did. The diagnosis behind it: states at two
+  depths settle close to each other (the plateau below), so anything shared
+  across bands becomes one blended policy — and under inverse-depth sampling
+  the tier-1 behaviour dominates the blend.
+- **Inverse-depth sampling starves the deep band** (one step in seven), which
+  is the band with the most to learn. It was designed for "deeper is better
+  at the same task"; a dial asks each band for a different behaviour. Sampled
+  uniformly, with a readout per band, T=16 lands on exactly two sentences
+  47% of the time (25%) and dial accuracy is 82.3% (73.0%), with every T=32
+  answer reading as the long tier.
+
+So at toy scale the dial is a direction, not a result. One sentence at T=8
+is solid; the second step is now about half right; the fourth is not there —
+T=32 ends on exactly four sentences 9% of the time and otherwise runs long.
+Each arm is one run of a seven-minute recipe, so differences of a few points
+between arms are not to be leaned on. On content: the corpus has 744 distinct
+wordings and all of them appear in training (the holdout holds out
+question-and-sampled-items pairs, not wordings), and the field still answers
+"name things that are salty" with a sentence about something else.
+
+## A teacher next door, and a way to talk to the mold
+
+**The teacher** (`nca_lm/teacher.py`) is whatever OpenAI-compatible server is
+on the machine — here Qwen4-35B-A3B through Lemonade Server, all of it in
+unified memory. `chat()` carries the thinking switch and the effort dial;
+`ask()` puts a journal in front of it, so a long distillation resumes after
+a restart and never pays twice for the same exchange — and asks again when
+the request behind a key has changed.
+
+**Distilling tiers** (`nca_lm/distill.py`, three stages, each resumable):
+
+```bash
+python3 -m nca_lm.distill questions --out data/distill/questions.jsonl \
+    --journal data/distill/questions.journal.jsonl
+python3 -m nca_lm.distill answers --questions data/distill/questions.jsonl \
+    --journal data/distill/answers.journal.jsonl --limit 400
+python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \
+    --journal data/distill/answers.journal.jsonl \
+    --tokenizer data/distill/tokenizer.json --out-dir data/distill/garden
+python3 train.py --arch field2d-attn-jev --clock 128 --clock-read \
+    --band-garden 8=data/distill/garden/8 --band-garden 16=... --multi-depth 8,16,32,64,128
+```
+
+The teacher writes questions across 25 domains, answers each at five
+lengths, and each tier becomes a garden for its band. The length
+instruction reaches the teacher as a system message and is dropped from the
+student's document, which is ChatML as the server renders it
+(`nca_lm/chatml.py`; the server's own system line is left out because it
+names the effort, which would name the tier). A tier's answer only serves
+when it was asked for the tier as defined now, ended on its own, and passes
+its grade; a question is kept when every tier passes and each says more
+than the last.
+
+What the pilot on twelve questions taught, per tier:
+
+| band | tier | ask | effort | words | tokens | finished |
+|---|---|---|---|---|---|---|
+| 8 | one sentence | at most 25 words | off | 15–33 | 21–41 | 13/13 |
+| 16 | two or three sentences | at most 60 words | low | 37–62 | 61–157 | 14/14 |
+| 32 | one paragraph | 80–150 words | high | 121–138 | 239–500 | 13/14 |
+| 64 | thorough | 300–400 words | low | 370–421 | 636–1,083 | 12/12 |
+| 128 | complete | 600–800 words | low | 693–826 | 1,555–3,182 | 12/12 |
+
+"Finished" counts answers that ended on their own inside their budget. The
+effort dial is not a length dial: at xhigh and max the teacher thought past
+every budget that left room to answer (all 1,100 or 2,200 tokens spent
+before the first word), and at high it finished 11 of 24 long answers. Low
+was the more reliable setting *and* the cheaper one. About 3,500 completion
+tokens and 45 seconds a question at 78 tokens/s.
+
+**Talking to it** (`chat.py`, `nca_lm/conversation.py`): a model-agnostic
+driver over a rolling context window. Each turn renders the transcript,
+keeps the system prefix and the newest whole turns under `--context`
+tokens, and settles the field once for the whole turn (the generator caches
+every cell's trajectory, so a token-by-token loop would only burn time).
+`generate()` takes `steps=` (the depth dial) and `stop_ids=` on every arch,
+with `generate_with_info()` reporting how many tokens were made and why it
+stopped. Two renderings: plain role markers, or `--style chatml`.
+
+```bash
+python3 chat.py --model model.pt --style chatml --steps 32 --context 1024 \
+    --message "why is the sky blue?" --message "and at sunset?"
+```
+
+## Cells that answer questions about themselves
+
+Every cell already predicts its token. `--arch field2d-attn-jev` lets it
+also answer typed questions about that prediction, read from the same
+settled state by a small head per question (`nca_lm/jev.py`): every question
+answered in parallel from one state, with a confidence attached
+(`nca_lm/decisions.py`). The default heads are `right` ("will this cell's
+next-token prediction be correct?") and `stop` ("does the turn end with the
+next token?"). Each is trained with a proper scoring rule (Brier by default)
+against a label the data already holds, so the confidence is something the
+rest of the system can lean on. At zero a head is the uniform distribution —
+confidence 0, an honest "I don't know yet" — and its loss gives the field no
+gradient until the head has moved, so a fresh head cannot disturb the token
+objective. `train.py` reports each head's accuracy, expected calibration
+error and Brier score per band.
+
+```bash
+python3 train.py --arch field2d-attn-jev --heads right,stop --band-garden ...
+python3 -m nca_lm.jev_probe data/tiers/model-jev.pt --garden data/tiers --dial
+```
+
+Measured on the tier corpus (the arms' recipe, heads on), held-out windows of
+tier 2:
+
+| | T=8 | T=32 |
+|---|---|---|
+| token accuracy | 0.81 | 0.81 |
+| `right`: right about itself, expected calibration error | 0.92, 0.023 | 0.93, 0.006 |
+| `stop`: accuracy, expected calibration error | 0.97, 0.026 | 0.98, 0.003 |
+
+**The heads are calibrated, and the `right` head's confidence tracks its
+correctness.** The shallow field is wrong 19% of the time overall; among the
+positions where it says ≥ 0.99 it covers 52% of them and is wrong 0.44% of
+the time, and at ≥ 0.95 it covers 67% and is wrong 2.1%. That is a usable
+selective signal.
+
+Two things it did not do here. Gating depth on that confidence did not pay:
+T=32 alone reads 0.641 mean capped loss, the best gate 0.645, and a gate
+that knows where the shallow field is right 0.620 — at this scale the
+shallow field is wrong mostly where the deep one is unsure too. And ending
+the turn where the `stop` head says so does not make the dial: exactly four
+sentences at T=32 went 7.0% → 11.5% on one arm and 0% → 7.5% on another,
+with T=16 never right. What it does do is end turns the end token never
+would — on the per-band arm, T=32 turns that ended went from 1% to 98% — so
+it is a stopping signal, not yet a count. (A turn that never ended before
+the trace ran out counts as not exact; an earlier reading of this probe
+counted cut-off answers and was withdrawn.)
+
+A `tier` head ("which answer tier is this cell speaking in?") can be asked
+for by name and is not a default: labelled with its band's own garden, the
+label says which depth the cell runs at, and that is all it learns. It was
+sure of T=8 and T=16 and called T=32 the same as T=16 at 0.96.
 
 ## Settling depth: a resonance valley, then a plateau
 
@@ -416,11 +622,25 @@ reboots.
 - `nca_lm/shapes.py` — rule parameter budgets and matched hidden widths
 - `nca_lm/signal_field.py`, `nca_lm/battery.py`, `nca_lm/reinforce.py` —
   error-signal fields, correctness battery, salt-and-food RLVR
-- `train.py` — training loop (`--corpus books|code`, `--arch`, `--shards-dir`,
-  `--multi-depth`, `--band-sampling`, `--band-loss-clamp`, `--eval-every`,
-  `--val-shards-dir`, `--tokenizer`, `--resume`, `--bf16`, `--optim8bit`,
-  `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`, `--epoch-eval-windows`,
-  `--device cuda`, `--zero-init-rule`)
+- `nca_lm/decisions.py`, `nca_lm/truth.py`, `nca_lm/facts/seed.jsonl` —
+  typed answers with a confidence; facts as food, bland or salt
+- `nca_lm/moe.py`, `nca_lm/model_2d_attn_moe.py` — the routed rule
+- `nca_lm/jev.py`, `nca_lm/model_2d_attn_jev.py`, `nca_lm/jev_probe.py` —
+  a decision head on every cell, and the probe that reads them
+- `nca_lm/tiers.py`, `nca_lm/tier_probe.py` — the synthetic tier corpus and
+  the dial read back
+- `nca_lm/teacher.py`, `nca_lm/distill.py`, `nca_lm/chatml.py` — a local
+  teacher behind a journal, tiered answers distilled from it, the block
+  format they are written in
+- `nca_lm/conversation.py`, `chat.py` — the rolling-window chat driver and
+  its CLI
+- `train.py` — training loop (`--corpus books|code`, `--arch`,
+  `--shards-dir`, `--multi-depth`, `--band-sampling`, `--band-loss-clamp`,
+  `--band-garden`, `--clock`, `--clock-read`, `--band-readout`,
+  `--experts`, `--top-k`, `--aux-weight`, `--heads`, `--head-weight`,
+  `--eval-every`, `--val-shards-dir`, `--tokenizer`, `--resume`, `--bf16`,
+  `--optim8bit`, `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`,
+  `--epoch-eval-windows`, `--device cuda`, `--zero-init-rule`)
 - `run_service.sh` — self-healing supervisor
 - `run_ab.sh` — the matched-parameter topology A/B
 - `bench_fit.py` — does a shape fit this GPU? memory, tokens/s, per depth
@@ -430,7 +650,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 326 unit tests across all of the above, including an
+- `nca_lm/tests/` — 624 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
@@ -440,7 +660,8 @@ reboots.
 python -m pytest nca_lm/tests/ -v   # verify dynamics
 python train.py                     # train on Alice in Wonderland (Gutenberg)
 python generate.py --prompt "Alice was" --tokens 120
-python viz.py                       # field dynamics plot + sample
+python viz.py                       # field-dynamics plot + sample
+python chat.py --model model.pt --steps 32 --message "hello"
 ```
 
 ## Honest status
@@ -471,11 +692,32 @@ not relaxation. "Settling" is the wrong metaphor; "feedback cascade" is the
 right one. Multi-band anchoring is the first thing that made a field stop
 growing — at a 1.3x perplexity cost, and only for ~70 steps.
 
+**Length.** A field trained on windows of 1,024 tokens reads windows of
+8,192 without falling off: the same 131,072 held-out tokens, chunked four
+ways, read 26.27 / 25.10 / 25.32 / 26.69 (perplexity at T=8), with runaway
+positions flat at 0.08–0.09%. Positions whose context is 2–8x longer than
+anything seen in training read 24–31, the same range as the first thousand.
+More context helps a little out to about 2K and stops helping after that.
+
+**Conversation.** The mold can be talked to (`chat.py`), and a local teacher
+can be distilled into length tiers. But nothing above toy scale has been
+taught on those tiers yet, the dial is a direction rather than a result (see
+above), and the field still does not bind a question to its answer. The
+decision heads are the one piece that is measured and works: a cell knows
+when it is likely to be wrong.
+
 ## Possible next steps
 
 - **Salt and food at scale.** The RLVR trainer, the error-signal field and
   the correctness battery exist and are tested; none has been run above toy
   scale on a model that can already bind a task.
+- **The dial on real answers.** A readout per band gives the bands different
+  policies on the synthetic corpus; the open parts are a stop the deep band
+  can hit after exactly its k-th sentence, and content. The distilled tiers
+  (`nca_lm.distill`) are the place to test both.
+- **Food for calibrated rightness.** The `right` head is a measured,
+  calibrated signal; the reward has not used it yet (a confident wrong
+  answer should cost more than a diffident one).
 - **Give the depth bands different jobs.** Train multi-band on sequences
   longer than the shallow band can span, so that more steps can buy reach.
 - **Distill at scale.** 300 Qwen pairs is a demonstration, not a corpus;
