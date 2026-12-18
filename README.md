@@ -294,12 +294,12 @@ trained on the harvest comes with the garden.
 
 **A second garden, from documented functions.** The Stack v1's deduplicated
 function set (`bigcode/stack-dedup-python-fns`, ungated) holds 5.36M
-top-level Python functions and every one carries a docstring, so each is a
-docstring→task pair on its own. `stack_fns` streams it into the same
-harvest format: `GROUP` consecutive functions make one package — the
-holdout unit, since nothing in the set names a repository — and the garden
-builder tokenizes it with the PyPI garden's tokenizer so one model can
-read both.
+top-level Python functions; 98% of a 20,000 sample carry a docstring, so
+nearly each is a docstring→task pair on its own. `stack_fns` streams it
+into the same harvest format: `GROUP` consecutive functions make one
+package — the holdout unit, since nothing in the set names a repository —
+and the garden builder tokenizes it with the PyPI garden's tokenizer so one
+model can read both.
 
 ```bash
 python3 -m nca_lm.stack_fns --cache-dir ~/nca-stack-fns --out-dir ~/nca-stack-fns/harvest

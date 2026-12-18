@@ -2,12 +2,12 @@
 builder can tokenize.
 
 ``bigcode/stack-dedup-python-fns`` is ungated, carries its content, and
-holds 5.36M top-level functions, every one with a docstring (5.8 GB of
-text). Each function becomes a one-file package: its source is a document
-and the garden builder derives the docstring-to-function pair from it.
-Nothing in the set names a repository, so a package here is a group of
-``GROUP`` consecutive functions and the holdout is by group. Near-duplicates
-may straddle that split; exact ones cannot (the garden drops later copies).
+holds 5.36M top-level Python functions, nearly all with a docstring (98%
+of a 20,000 sample; 5.8 GB of text). ``GROUP`` consecutive functions make
+one package: each function's source is a document, the garden builder
+derives the docstring-to-function pair from it, and the holdout is by
+package. Nothing in the set names a repository, so near-duplicates may
+straddle that split; exact ones cannot (the garden drops later copies).
 
     python3 -m nca_lm.stack_fns --cache-dir ~/nca-stack-fns --out-dir ~/nca-stack-fns/harvest
     python3 -m nca_lm.code_garden --src ~/nca-stack-fns/harvest \\
@@ -26,6 +26,7 @@ REPO = "bigcode/stack-dedup-python-fns"
 GROUP = 200          # functions per package, i.e. per holdout unit
 MIN_CHARS = 20
 MAX_CHARS = 8_000    # a longer function is not a document worth a window
+TOP_DEF = ("def ", "async def ")   # at column 0, so not a method or a closure
 
 
 def download(cache_dir: str, repo: str = REPO) -> list[str]:
@@ -38,7 +39,8 @@ def download(cache_dir: str, repo: str = REPO) -> list[str]:
 
 def keep(content: str) -> bool:
     """A top-level ``def`` of a length worth tokenizing."""
-    return MIN_CHARS <= len(content) <= MAX_CHARS and content.startswith("def ")
+    return (MIN_CHARS <= len(content) <= MAX_CHARS
+            and content.startswith(TOP_DEF))
 
 
 def package_text(items: list) -> str:

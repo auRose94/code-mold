@@ -23,6 +23,7 @@ def tiny_parquet(tmp_path, functions, name="train-00000-of-00001.parquet"):
 class TestKeep:
     def test_a_top_level_function_of_reasonable_length(self):
         assert sf.keep(FN)
+        assert sf.keep(FN.replace("def add", "async def add"))
 
     def test_methods_and_stubs_and_overlong_sources_are_dropped(self):
         assert not sf.keep("    " + FN)                  # a method
