@@ -12,8 +12,9 @@ import pytest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 CLIS = [["train.py"], ["tsweep.py"], ["generate.py"], ["bench_fit.py"],
-        ["depth_analysis.py"], ["-m", "nca_lm.code_garden"], ["-m", "nca_lm.pypi_harvest"],
-        ["-m", "nca_lm.stack_fns"], ["-m", "nca_lm.mix_gardens"]]
+        ["depth_analysis.py"], ["chat.py"], ["-m", "nca_lm.code_garden"],
+        ["-m", "nca_lm.pypi_harvest"], ["-m", "nca_lm.stack_fns"],
+        ["-m", "nca_lm.mix_gardens"]]
 CLIS += [["-m", "nca_lm.tiers"], ["-m", "nca_lm.tier_probe"],
          ["-m", "nca_lm.distill", "questions"], ["-m", "nca_lm.distill", "answers"],
          ["-m", "nca_lm.distill", "garden"]]
