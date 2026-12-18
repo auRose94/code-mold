@@ -52,6 +52,12 @@ def build_model(arch: str, cfg: dict, n_steps: int):
         from nca_lm.model_2d_attn import NCA2DAttn_LM
         return NCA2DAttn_LM(vocab_size=vocab, n_steps=n_steps,
                             grid_width=cfg.get("grid_width", 64), **kw)
+    if arch == "field2d-attn-moe":
+        from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
+        return NCA2DAttnMoE_LM(vocab_size=vocab, n_steps=n_steps,
+                               grid_width=cfg.get("grid_width", 64),
+                               experts=cfg.get("experts", 8),
+                               top_k=cfg.get("top_k", 1), **kw)
     if arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         return NCA3D_LM(vocab_size=vocab, n_steps=n_steps,
