@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
 from train import (DEPTH_CAPABLE, RUNAWAY_NATS, band_ppl_str, band_step,
-                   band_weights, parse_depths, token_loss)
+                   band_weights, clip_grad_norm_safe, parse_depths, token_loss)
 
 
 def small4d(**kw):
@@ -124,6 +124,45 @@ class TestParseDepthsAndWeights:
         token_loss(logits, y, 20.0).backward()
         assert logits.grad[0, 7].abs().sum() == 0          # the runaway: silent
         assert logits.grad[0, :7].abs().sum() > 0          # the rest: as before
+
+
+class TestClipGradNormSafe:
+    def params(self, *values):
+        p = torch.nn.Parameter(torch.zeros(len(values)))
+        p.grad = torch.tensor(values)
+        return [p]
+
+    def test_matches_torch_for_ordinary_gradients(self):
+        g = torch.Generator().manual_seed(0)
+        a, b = torch.nn.Parameter(torch.randn(6, generator=g)), torch.nn.Parameter(torch.randn(6, generator=g))
+        a.grad, b.grad = torch.randn(6, generator=g), torch.randn(6, generator=g)
+        theirs = [torch.nn.Parameter(a.detach().clone()), torch.nn.Parameter(b.detach().clone())]
+        theirs[0].grad, theirs[1].grad = a.grad.clone(), b.grad.clone()
+        norm, finite = clip_grad_norm_safe([a, b], 0.5)
+        torch_norm = torch.nn.utils.clip_grad_norm_(theirs, 0.5).item()
+        assert finite and norm == pytest.approx(torch_norm, rel=1e-5)
+        assert torch.allclose(a.grad, theirs[0].grad) and torch.allclose(b.grad, theirs[1].grad)
+
+    def test_below_the_norm_nothing_is_touched(self):
+        params = self.params(0.3, -0.4)
+        norm, finite = clip_grad_norm_safe(params, 1.0)
+        assert finite and norm == pytest.approx(0.5)
+        assert params[0].grad.tolist() == pytest.approx([0.3, -0.4])
+
+    def test_huge_finite_gradients_keep_their_direction(self):
+        # torch.nn.utils.clip_grad_norm_ zeroes these: the squared norm is
+        # inf in fp32, the coefficient 0, the step silently lost.
+        params = self.params(1e30, -1e30, 5e29)
+        norm, finite = clip_grad_norm_safe(params, 1.0)
+        assert finite and norm > 1e30
+        assert params[0].grad.norm().item() == pytest.approx(1.0, rel=1e-5)
+        assert params[0].grad[0] > 0 > params[0].grad[1]
+
+    def test_non_finite_gradient_is_reported_not_clipped(self):
+        params = self.params(1.0, float("nan"))
+        norm, finite = clip_grad_norm_safe(params, 1.0)
+        assert not finite and math.isinf(norm)
+        assert params[0].grad[0].item() == 1.0 and math.isnan(params[0].grad[1].item())
 
 
 def grads_of(model, x, y, steps):

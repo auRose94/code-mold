@@ -129,6 +129,42 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     return total
 
 
+def _squared_norm_f64(g: torch.Tensor, chunk: int = 1 << 20) -> float:
+    """Sum of squares in float64, chunk by chunk (no copy of the whole tensor)."""
+    flat = g.reshape(-1)
+    return sum(flat[i:i + chunk].double().pow(2).sum().item()
+               for i in range(0, flat.numel(), chunk))
+
+
+def clip_grad_norm_safe(parameters, max_norm: float) -> tuple[float, bool]:
+    """Clip gradients to ``max_norm``; returns ``(norm, finite)``.
+
+    ``torch.nn.utils.clip_grad_norm_`` squares gradients in fp32. A deep
+    band's can reach 1e21: the squared norm overflows to inf, the clip
+    coefficient is 0, and the step is silently reduced to nothing. Here
+    each parameter's norm is combined in float64, and one that overflows
+    fp32 is measured in float64 chunk by chunk. A gradient that is itself
+    non-finite is reported, never clipped: the caller skips the step.
+    """
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return 0.0, True
+    squares = 0.0
+    for g in grads:
+        norm = g.norm().item()
+        if not math.isfinite(norm):
+            if not bool(torch.isfinite(g).all()):
+                return float("inf"), False
+            norm = math.sqrt(_squared_norm_f64(g))
+        squares += norm * norm
+    total = math.sqrt(squares)
+    if total > max_norm:
+        scale = max_norm / (total + 1e-6)
+        for g in grads:
+            g.mul_(scale)
+    return total, True
+
+
 def get_device() -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -450,6 +486,7 @@ def train(args):
     # --- resume: continue from the crash-safe checkpoint if present ---
     start_epoch, steps_into_epoch = 0, 0
     step, best_val, patience_count = 0, float("inf"), 0
+    skipped_steps = 0
     best_state = None
     if args.resume and os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device,
@@ -497,8 +534,14 @@ def train(args):
             # same weights must stay coherent wherever they are anchored.
             loss = band_step(model, x, y, depth_list, band_probs, band_rng,
                              bf16=bf16_enabled, clamp=args.band_loss_clamp)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
+            if finite:
+                opt.step()
+            else:
+                # One poisoned update costs the run; a skipped step costs nothing.
+                skipped_steps += 1
+                print(f"  step {step}: non-finite gradient (norm {grad_norm}), "
+                      f"step skipped ({skipped_steps} so far)", flush=True)
             sched.step()
             total_loss += loss
             step += 1
@@ -577,7 +620,8 @@ def train(args):
     tok.save(os.path.join(DATA_DIR, "final-tokenizer.json"))
     with open(marker_path, "w") as f:
         f.write(f"best val {best_val:.4f}\n")
-    print(f"saved model -> {out}  (best val loss {best_val:.4f})")
+    print(f"saved model -> {out}  (best val loss {best_val:.4f}, "
+          f"{skipped_steps} steps skipped for non-finite gradients)")
 
 
 if __name__ == "__main__":
