@@ -359,7 +359,8 @@ def main():
     args = ap.parse_args()
 
     from nca_lm import teacher
-    bands = ([int(b) for b in args.bands.split(",")] if args.bands else None)
+    bands = ([int(b) for b in args.bands.split(",")]
+             if getattr(args, "bands", None) else None)
     if args.stage == "questions":
         stage_questions(args.out, teacher.Journal(args.journal), args.model,
                         per_domain=args.per_domain, limit=args.limit, seed=args.seed)

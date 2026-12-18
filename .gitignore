@@ -29,3 +29,6 @@ data/tiers/
 
 # Copied from the teacher model directory for local probes.
 data/probes/extrap/
+
+# Teacher journals and gardens (large; reproducible from the journal).
+data/distill/
