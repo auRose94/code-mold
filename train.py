@@ -568,7 +568,7 @@ if __name__ == "__main__":
                         "cost grows with the number of bands, not the deepest")
     p.add_argument("--val-shards-dir", type=str, default=None,
                    help="separate validation shard dir (a garden's package-"
-                        "level holdout); default: the tail 5% of --shards-dir")
+                        "level holdout); default: the tail 5%% of --shards-dir")
     p.add_argument("--tokenizer", type=str, default=None,
                    help="tokenizer JSON (a garden's own); default: data/bpe-<vocab>.json")
     p.add_argument("--num-workers", type=int, default=2,
