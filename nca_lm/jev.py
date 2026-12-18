@@ -92,9 +92,14 @@ def gated_logits(shallow_logits: torch.Tensor, shallow_right: torch.Tensor,
     everywhere else.
 
     ``shallow_right`` is the shallower field's ``right`` distribution over
-    its two choices, ``true`` first. The deeper field is never asked: it is
+    its two choices, ``true`` first -- the head's own output, not one
+    probability squeezed out of it. The deeper field is never asked: it is
     the fallback, and asking it would mean settling everything deeply.
     """
+    if shallow_right.shape != shallow_logits.shape[:-1] + (2,):
+        raise ValueError("shallow_right is the right head's distribution over "
+                         f"its two choices, {tuple(shallow_logits.shape[:-1])} + (2,); "
+                         f"got {tuple(shallow_right.shape)}")
     confident = shallow_right[..., TRUE] >= threshold
     return torch.where(confident.unsqueeze(-1), shallow_logits, deep_logits)
 

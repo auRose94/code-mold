@@ -66,6 +66,10 @@ def test_a_confident_shallow_field_is_read_and_the_rest_falls_back():
     assert out[0, 2].tolist() == [0.0] * 5
     assert jev.share_confident(right, 0.5) == pytest.approx(2 / 3)
     assert jev.share_confident(right, 0.95) == 0.0
+    # one probability squeezed out of the head would quietly gate every
+    # position by the first one's; it is refused
+    with pytest.raises(ValueError, match="distribution"):
+        jev.gated_logits(shallow, right[..., jev.TRUE], deep, threshold=0.5)
 
 
 def test_a_heads_distribution_answers_through_the_decisions_module():
