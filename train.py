@@ -51,7 +51,8 @@ def marker_path_for(arch: str, base: str | None = None) -> str:
 
 
 # Arches whose forward accepts a ``steps`` override (multi-band capable).
-DEPTH_CAPABLE = ("field2d", "field2d-attn", "field3d-attn", "field4d-attn")
+DEPTH_CAPABLE = ("field2d", "field2d-attn", "field2d-attn-moe",
+                 "field3d-attn", "field4d-attn")
 
 # A held-out position loss above this (nats) is a cell running away, not a
 # hard token: settled fields fail at depth on a few of them, at 1e6 and up.
@@ -156,9 +157,21 @@ def choose_bands(depths: list, weights, rng: "random.Random") -> list:
     return [depths[rng.choices(range(len(depths)), weights)[0]]]
 
 
+def with_auxiliary(loss: torch.Tensor, model, aux_weight: float) -> torch.Tensor:
+    """``loss`` plus a routed rule's load-balancing term.
+
+    The term is what the model's forward left on ``last_aux_loss``: the sum
+    over the settled steps of the Switch loss, so it grows with the depth.
+    It joins what is backpropagated and not the loss the log reports, which
+    stays the token loss and so stays comparable across architectures.
+    """
+    aux = getattr(model, "last_aux_loss", None)
+    return loss + aux_weight * aux if aux_weight and aux is not None else loss
+
+
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
               bf16: bool = False, clamp: float = 0.0, tail: float = 0.0,
-              chosen: list | None = None) -> float:
+              chosen: list | None = None, aux_weight: float = 0.0) -> float:
     """One optimizer step's forward and backward. Returns the loss value.
 
     Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
@@ -173,14 +186,15 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     ``x`` and ``y`` are one batch, or ``{band: batch}`` when bands read
     different gardens. ``chosen`` is the bands already drawn by
     ``choose_bands``, for a caller that must know the band before it can
-    fetch the batch.
+    fetch the batch. ``aux_weight`` adds a routed rule's load-balancing term
+    (see ``with_auxiliary``).
     """
     ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
            if bf16 else contextlib.nullcontext())
     if depths == [None]:
         with ctx:
             loss = token_loss(model(x), y, clamp, tail)
-        loss.backward()
+            with_auxiliary(loss, model, aux_weight).backward()
         return loss.item()
     if chosen is None:
         chosen = choose_bands(depths, weights, rng)
@@ -192,7 +206,7 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
         xd, yd = (x[d], y[d]) if isinstance(x, dict) else (x, y)
         with ctx:
             part = token_loss(model(xd, steps=d), yd, clamp, tail) / len(chosen)
-        part.backward()
+            with_auxiliary(part, model, aux_weight).backward()
         total += part.item()
     return total
 
@@ -485,6 +499,15 @@ def train(args):
             dropout=args.dropout, seed=args.seed,
             grad_checkpoint=args.grad_checkpoint, clock=args.clock,
         )
+    elif args.arch == "field2d-attn-moe":
+        from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
+        model = NCA2DAttnMoE_LM(
+            vocab_size=tok.get_vocab_size(),
+            d_model=args.d_model, hidden=args.hidden,
+            grid_width=args.grid_width, n_steps=max(1, args.steps),
+            experts=args.experts, top_k=args.top_k, dropout=args.dropout,
+            seed=args.seed, grad_checkpoint=args.grad_checkpoint,
+        )
     elif args.arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         model = NCA3D_LM(
@@ -549,6 +572,9 @@ def train(args):
         "attn": f"arch=attn loops={args.steps} heads=4",
         "field2d-attn": (f"arch=field2d-attn grid_width={args.grid_width} "
                          f"steps={args.steps} +attention-hop"),
+        "field2d-attn-moe": (f"arch=field2d-attn-moe grid_width={args.grid_width} "
+                             f"steps={args.steps} +attention-hop "
+                             f"experts={args.experts} top_k={args.top_k}"),
         "field3d": (f"arch=field3d grid={args.grid_width}x{args.grid_height} "
                     f"steps={args.steps} (reach ~{args.steps * args.grid_width * args.grid_height} tokens)"),
         "field3d-attn": (f"arch=field3d-attn grid={args.grid_width}x{args.grid_height} "
@@ -676,7 +702,8 @@ def train(args):
                     by = {d: own[d][1] if d in own else y for d in chosen}
             loss = band_step(model, bx, by, depth_list, band_probs, band_rng,
                              bf16=bf16_enabled, clamp=args.band_loss_clamp,
-                             tail=args.band_loss_tail, chosen=chosen)
+                             tail=args.band_loss_tail, chosen=chosen,
+                             aux_weight=args.aux_weight)
             grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
             if finite:
                 opt.step()
@@ -785,8 +812,8 @@ if __name__ == "__main__":
     p.add_argument("--shards-dir", type=str, default=None,
                    help="token shard dir from data_pipeline (overrides corpus)")
     p.add_argument("--arch", choices=["field", "attn", "field2d", "field2d-attn",
-                                      "field3d", "field3d-attn", "field4d",
-                                      "field4d-attn"],
+                                      "field2d-attn-moe", "field3d", "field3d-attn",
+                                      "field4d", "field4d-attn"],
                    default="field")
     p.add_argument("--grid-width", type=int, default=64,
                    help="2D/3D/4D wrapped-grid width")
@@ -878,6 +905,13 @@ if __name__ == "__main__":
                         "first STEPS steps (0 = none). Without it the rule "
                         "is the same at every step, so depth can only mean "
                         "'more settled'")
+    p.add_argument("--experts", type=int, default=8,
+                   help="field2d-attn-moe: experts behind the rule's router")
+    p.add_argument("--top-k", type=int, default=1,
+                   help="field2d-attn-moe: experts each cell consults a step")
+    p.add_argument("--aux-weight", type=float, default=0.01,
+                   help="field2d-attn-moe: weight of the load-balancing term, "
+                        "summed over the settled steps")
     p.add_argument("--val-shards-dir", type=str, default=None,
                    help="separate validation shard dir (a garden's package-"
                         "level holdout); default: the tail 5%% of --shards-dir")
