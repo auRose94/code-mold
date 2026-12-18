@@ -1,15 +1,17 @@
 import math
+import os
 import random
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from nca_lm.data import DATA_DIR
 from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
 from train import (DEPTH_CAPABLE, RUNAWAY_NATS, band_ppl_str, band_step,
-                   band_weights, clip_grad_norm_safe, model_score, parse_depths,
-                   token_loss)
+                   band_weights, checkpoint_path_for, clip_grad_norm_safe,
+                   marker_path_for, model_score, parse_depths, token_loss)
 
 
 def small4d(**kw):
@@ -104,6 +106,12 @@ class TestParseDepthsAndWeights:
         assert band_ppl_str([8, 16], [math.log(50.0), math.log(49.5)]) == "T8:50.0  T16:49.5"
         assert band_ppl_str([None], [math.log(40.0)]) == "T*:40.0"
         assert band_ppl_str([8], [100.0]) == f"T8:{math.exp(20):.1f}"  # capped, no overflow
+
+    def test_checkpoint_and_marker_follow_the_base(self, tmp_path):
+        base = str(tmp_path / "run")
+        assert checkpoint_path_for("field2d", base) == os.path.join(base, "checkpoint-field2d.pt")
+        assert marker_path_for("field2d", base) == os.path.join(base, "TRAINING_COMPLETE-field2d")
+        assert checkpoint_path_for("field2d").startswith(DATA_DIR)
 
     def test_model_score_is_not_moved_by_runaway_positions(self):
         # A deep band's raw mean is its tail; selection must see the rest.

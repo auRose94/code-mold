@@ -58,6 +58,10 @@ def test_garden_to_checkpoint(tmp_path, arch, grid):
     assert stats["shards"]["train"] >= 1 and stats["shards"]["holdout"] >= 1
 
     out = tmp_path / "model.pt"
+    # The run's rolling checkpoint must not touch the repo's own: a test run
+    # of the trainer on a training machine would overwrite a paused run.
+    real = os.path.join(ROOT, "data", f"checkpoint-{arch}.pt")
+    before = os.stat(real).st_mtime_ns if os.path.exists(real) else None
     proc = subprocess.run(
         [sys.executable, "-u", "train.py", "--arch", arch, *grid,
          "--shards-dir", str(garden), "--val-shards-dir", str(garden / "holdout"),
@@ -67,7 +71,7 @@ def test_garden_to_checkpoint(tmp_path, arch, grid):
          "--num-workers", "0", "--multi-depth", "1,2", "--band-sampling", "inv",
          "--eval-every", "5", "--eval-windows", "4",
          "--band-loss-clamp", "20",
-         "--save-every", "0", "--out", str(out)],
+         "--save-every", "0", "--out", str(out), "--ckpt-dir", str(tmp_path / "run")],
         cwd=ROOT, capture_output=True, text=True, timeout=300,
         env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
     log = proc.stdout + proc.stderr
@@ -80,6 +84,8 @@ def test_garden_to_checkpoint(tmp_path, arch, grid):
     assert mid and "T1:" in mid[-1] and "T2:" in mid[-1], log
     assert any("capped val" in line and "runaway" in line for line in log.splitlines()), log
     assert "saved model" in log and out.exists()
+    after = os.stat(real).st_mtime_ns if os.path.exists(real) else None
+    assert after == before
 
     import torch
     import tsweep

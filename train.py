@@ -37,13 +37,17 @@ def atomic_save(obj, path: str) -> None:
     os.replace(tmp, path)
 
 
-def checkpoint_path_for(arch: str) -> str:
-    """Per-arch rolling checkpoint path — parallel runs must not share."""
-    return os.path.join(DATA_DIR, f"checkpoint-{arch}.pt")
+def checkpoint_path_for(arch: str, base: str | None = None) -> str:
+    """Per-arch rolling checkpoint path — parallel runs must not share.
+
+    ``base`` moves it, and the marker, out of ``data/``: a trial run of the
+    trainer (a test, a probe) must not overwrite a paused run's resume point.
+    """
+    return os.path.join(base or DATA_DIR, f"checkpoint-{arch}.pt")
 
 
-def marker_path_for(arch: str) -> str:
-    return os.path.join(DATA_DIR, f"TRAINING_COMPLETE-{arch}")
+def marker_path_for(arch: str, base: str | None = None) -> str:
+    return os.path.join(base or DATA_DIR, f"TRAINING_COMPLETE-{arch}")
 
 
 # Arches whose forward accepts a ``steps`` override (multi-band capable).
@@ -476,8 +480,10 @@ def train(args):
     print(f"architecture: d_model={args.d_model} hidden={args.hidden} {arch_desc}")
 
     # --- resume/fresh handling (before anything expensive) ---
-    ckpt_path = checkpoint_path_for(args.arch)
-    marker_path = marker_path_for(args.arch)
+    if args.ckpt_dir:
+        os.makedirs(args.ckpt_dir, exist_ok=True)
+    ckpt_path = checkpoint_path_for(args.arch, args.ckpt_dir)
+    marker_path = marker_path_for(args.arch, args.ckpt_dir)
     if args.fresh:
         for p in (ckpt_path, marker_path):
             if os.path.exists(p):
@@ -691,6 +697,9 @@ if __name__ == "__main__":
                    help="continue from data/checkpoint.pt if present")
     p.add_argument("--fresh", action="store_true",
                    help="delete checkpoint + completion marker at start")
+    p.add_argument("--ckpt-dir", default=None,
+                   help="where the rolling checkpoint and completion marker "
+                        "live (default: data/)")
     p.add_argument("--save-every", type=int, default=500,
                    help="mid-epoch checkpoint interval in steps (0=off)")
     p.add_argument("--eval-every", type=int, default=0,

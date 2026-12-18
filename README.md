@@ -352,7 +352,7 @@ reboots.
 - `train.py` — training loop (`--corpus books|code`, `--arch`, `--shards-dir`,
   `--multi-depth`, `--band-sampling`, `--band-loss-clamp`, `--eval-every`,
   `--val-shards-dir`, `--tokenizer`, `--resume`, `--bf16`, `--optim8bit`,
-  `--grad-checkpoint`, `--ckpt-segment`, `--zero-init-rule`)
+  `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`, `--zero-init-rule`)
 - `run_service.sh` — self-healing supervisor
 - `run_ab.sh` — the matched-parameter topology A/B
 - `bench_fit.py` — does a shape fit this GPU? memory, tokens/s, per depth
@@ -362,7 +362,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 304 unit tests across all of the above, including an
+- `nca_lm/tests/` — 305 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
