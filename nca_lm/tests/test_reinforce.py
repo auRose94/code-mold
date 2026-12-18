@@ -159,3 +159,65 @@ class TestFactTaskStep:
                         [FactTask(context=BOILING_Q)], "cpu", k=1,
                         max_new_tokens=4)
         assert tel["food"] == 1 and tel["salt"] == 0
+
+
+class TestCalibration:
+    """The verifier's verdict, taught to the field's own confidence."""
+
+    def test_stated_confidence_averages_the_completion_only(self):
+        from nca_lm.reinforce import calibration_penalty, stated_confidence
+        p = torch.tensor([[9.0, 0.2, 0.4, 0.9, 9.0], [9.0, 0.6, 0.2, 9.0, 9.0]])
+        y = torch.tensor([[-100, 3, 4, 5, -100], [-100, 3, 4, -100, -100]])
+        assert stated_confidence(p, y).tolist() == pytest.approx([0.5, 0.4])
+        # sure and right, sure and wrong, diffident and right
+        penalty = calibration_penalty(torch.tensor([0.9, 0.9, 0.3]),
+                                      torch.tensor([True, False, True]))
+        assert penalty.item() == pytest.approx((0.01 + 0.81 + 0.49) / 3)
+        assert calibration_penalty(torch.tensor([0.0, 1.0]),
+                                   torch.tensor([False, True])).item() == 0.0
+
+    @staticmethod
+    def _headed(lr=0.1):
+        from nca_lm.model_2d_attn_jev import NCA2DAttnJev_LM
+        torch.manual_seed(0)
+        model = NCA2DAttnJev_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
+                               n_steps=3)
+        # only the heads learn here: what is measured is the head's lesson
+        opt = torch.optim.Adam([*model.head_w.parameters(), *model.head_b.parameters()],
+                               lr=lr)
+        return model, opt
+
+    def test_a_group_the_policy_gradient_has_nothing_to_say_about_still_teaches_it(self):
+        from nca_lm.truth import FactTask
+        model, opt = self._headed()
+        # every sample is food and the baseline already says so: no advantage
+        silent = rlvr_step(model, _StubTok(), opt, [FactTask(context=BOILING_Q)],
+                           "cpu", k=2, max_new_tokens=4, baseline=1.0)
+        assert silent["groups"] == 0
+        tel = rlvr_step(model, _StubTok(), opt, [FactTask(context=BOILING_Q)],
+                        "cpu", k=2, max_new_tokens=4, baseline=1.0,
+                        calibration_weight=1.0)
+        # a zero head states one half; the verdict is right, so it costs 0.25
+        assert tel["groups"] == 1
+        assert tel["confidence"] == pytest.approx(0.5, abs=1e-3)
+        assert tel["miscalibration"] == pytest.approx(0.5, abs=1e-3)
+        assert tel["loss"] == pytest.approx(0.25, abs=1e-3)
+
+    def test_the_head_learns_what_the_verifier_says_about_it(self):
+        from nca_lm.truth import FactTask
+        model, opt = self._headed()
+        for _ in range(12):
+            tel = rlvr_step(model, _StubTok(), opt, [FactTask(context=BOILING_Q)],
+                            "cpu", k=2, max_new_tokens=4, baseline=1.0,
+                            calibration_weight=1.0)
+        # the stub's answer is food on every step (the counts are per step)
+        assert tel["food"] == 2 and tel["salt"] == 0
+        assert tel["confidence"] > 0.6 and tel["miscalibration"] < 0.4
+
+    def test_without_the_weight_nothing_changes(self):
+        from nca_lm.truth import FactTask
+        model, opt = self._headed()
+        tel = rlvr_step(model, _StubTok(), opt, [FactTask(context=BOILING_Q)],
+                        "cpu", k=2, max_new_tokens=4, baseline=1.0,
+                        calibration_weight=0.0)
+        assert tel["groups"] == 0 and tel["confidence"] == 0.0

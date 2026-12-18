@@ -69,6 +69,24 @@ def policy_gradient_loss(logits: torch.Tensor, y: torch.Tensor,
     return -(advantages.detach() * per_seq).mean()
 
 
+def stated_confidence(p_right: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Each sample's mean ``right`` probability over its completion tokens:
+    what the field said, as it answered, about its own answer. ``y`` is the
+    step's target stream (``-100`` off the completion), and ``p_right[:, i]``
+    is the cell's confidence in the token ``y[:, i]``."""
+    said = (y != -100).to(p_right.dtype)
+    return (p_right * said).sum(dim=1) / said.sum(dim=1).clamp(min=1)
+
+
+def calibration_penalty(confidence: torch.Tensor,
+                        correct: torch.Tensor) -> torch.Tensor:
+    """Brier score of the stated confidence against the verifier's verdict:
+    a confident wrong answer costs more than a diffident one, a diffident
+    right answer more than a confident one, and a field that knows itself
+    pays nothing."""
+    return ((confidence - correct.to(confidence.dtype)) ** 2).mean()
+
+
 @torch.no_grad()
 def sample_group(model, tok, task: str, device: str, k: int,
                  max_new_tokens: int = 96, temperature: float = 0.9,
@@ -98,7 +116,8 @@ def rlvr_step(model, tok, optimizer, tasks: list, device: str,
               temperature: float = 0.9, seed: int | None = None,
               gen_budget: int = 24, baseline: float = 0.0,
               baseline_decay: float = 0.95,
-              facts: list | None = None) -> dict:
+              facts: list | None = None,
+              calibration_weight: float = 0.0) -> dict:
     """One GRPO-style update over a batch of tasks. Returns telemetry.
 
     A task is either a code-task string or a truth.FactTask (conversation,
@@ -106,16 +125,24 @@ def rlvr_step(model, tok, optimizer, tasks: list, device: str,
     both. ``facts`` backs the fact tasks, defaulting to the seed set.
     ``baseline`` is an EMA of past mean reward; the new baseline value is
     returned in the telemetry for the caller to thread through.
+
+    ``calibration_weight`` (a model with decision heads, ``--arch
+    field2d-attn-jev``): the verifier's verdict is also taught to the
+    ``right`` head, as a Brier score on the confidence the field stated
+    while answering. It is added to the loss even for a group the policy
+    gradient has nothing to say about (every reward at the baseline).
     """
     from nca_lm.truth import FactTask, build_answer_prompt, load_facts, \
         reward_for_answer
     if facts is None and any(isinstance(t, FactTask) for t in tasks):
         facts = load_facts()
+    calibrated = calibration_weight > 0 and hasattr(model, "forward_states")
     model.train()
     total_reward, food, salt = 0.0, 0, 0
     n_samples = 0
     all_losses = []
     new_baseline = baseline
+    stated, off_by, judged = 0.0, 0.0, 0
     for t_i, task in enumerate(tasks[:gen_budget // k]):
         seed = None if seed is None else seed + t_i * 1000
         # A fact task is conversation: the context is its own prompt and
@@ -147,7 +174,8 @@ def rlvr_step(model, tok, optimizer, tasks: list, device: str,
         n_samples += len(rewards)
         food += sum(1 for v in verdicts if v.startswith("food"))
         salt += sum(1 for v in verdicts if v.startswith("salt"))
-        if adv.abs().sum() == 0:  # baseline exactly equals every reward
+        no_gradient = adv.abs().sum() == 0  # baseline equals every reward
+        if no_gradient and not calibrated:
             continue
         # Build (K, L) token stream: prompt + completion, with targets
         # shifted (predict token t from position t-1).
@@ -161,18 +189,34 @@ def rlvr_step(model, tok, optimizer, tasks: list, device: str,
             seq = seq[:L]
             x[j, :len(seq)] = torch.tensor(seq, device=device)
             y[j, :len(seq) - 1] = torch.tensor(seq[1:], device=device)
-        logits = model(x)
-        loss = policy_gradient_loss(logits, y, adv, prompt_len) * lr_scale
+        if calibrated:
+            logits, states = model.forward_states(x)
+        else:
+            logits = model(x)
+        loss = torch.zeros((), device=device)
+        if not no_gradient:
+            loss = loss + policy_gradient_loss(logits, y, adv, prompt_len) * lr_scale
+        if calibrated:
+            from nca_lm import jev
+            p_right = model.decisions(states)["right"].softmax(-1)[..., jev.TRUE]
+            confidence = stated_confidence(p_right, y)
+            correct = rewards_t > 0
+            loss = loss + calibration_weight * calibration_penalty(confidence, correct)
+            stated += float(confidence.sum())
+            off_by += float((confidence - correct.float()).abs().sum())
+            judged += k
         loss.backward()
         all_losses.append(loss.item())
+    calibration = {"confidence": stated / max(1, judged),
+                   "miscalibration": off_by / max(1, judged)}
     if not all_losses:
         return {"loss": 0.0, "reward": total_reward / max(1, n_samples),
                 "food": food, "salt": salt, "groups": 0,
-                "baseline": new_baseline}
+                "baseline": new_baseline, **calibration}
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     return {"loss": sum(all_losses) / len(all_losses),
             "reward": total_reward / max(1, n_samples),
             "food": food, "salt": salt, "groups": len(all_losses),
-            "baseline": new_baseline}
+            "baseline": new_baseline, **calibration}
