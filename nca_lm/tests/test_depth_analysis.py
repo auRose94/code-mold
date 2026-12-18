@@ -162,6 +162,14 @@ class TestGateStats:
         assert g["oracle"]["runaway"] == g["gate"]["gated"]["runaway"] == 0.0
         assert g["deep"]["capped_ppl"] > g["oracle"]["capped_ppl"]
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_the_threshold_search_runs_on_whatever_device_the_data_is_on(self):
+        nll_s, nll_d, growth = self._case()
+        g = da.gate_stats(nll_s.cuda(), nll_d.cuda(), growth.cuda())
+        cpu = da.gate_stats(nll_s, nll_d, growth)
+        assert g["gate"]["threshold"] == cpu["gate"]["threshold"]
+        assert g["gate"]["gated"]["capped_ppl"] == pytest.approx(cpu["gate"]["gated"]["capped_ppl"])
+
     def test_without_runaways_there_is_nothing_to_gate(self):
         g = da.gate_stats(torch.full((50,), 2.0), torch.full((50,), 2.0), torch.zeros(50))
         assert g["hot"] == 0 and "gate" not in g and "oracle" not in g

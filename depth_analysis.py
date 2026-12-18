@@ -150,7 +150,8 @@ def best_threshold(ordinary: torch.Tensor, hot: torch.Tensor,
     """
     if not hot.numel() or not ordinary.numel():
         return -math.inf, 0, 0
-    grid = torch.unique(torch.quantile(ordinary.float(), torch.linspace(0.99, 1.0, probes)))
+    q = torch.linspace(0.99, 1.0, probes, device=ordinary.device)
+    grid = torch.unique(torch.quantile(ordinary.float(), q))
     misses = (hot[None, :] <= grid[:, None]).sum(1)
     alarms = (ordinary[None, :] > grid[:, None]).sum(1)
     i = int((misses + alarms).argmin())
