@@ -19,7 +19,7 @@ class NCA3DAttn_LM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 32, grid_height: int = 8, n_steps: int = 8,
                  dropout: float = 0.0, seed: int = 0, radius: int = 0,
-                 use_signal: bool = False):
+                 use_signal: bool = False, grad_checkpoint: bool = False):
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -28,6 +28,7 @@ class NCA3DAttn_LM(nn.Module):
         self.n_steps = n_steps
         self.arch = "field3d-attn"
         self.use_signal = use_signal
+        self.grad_checkpoint = grad_checkpoint
 
         g = torch.Generator().manual_seed(seed)
         self.emb = nn.Embedding(vocab_size, d_model)
@@ -44,20 +45,22 @@ class NCA3DAttn_LM(nn.Module):
         self.b1 = nn.Parameter(torch.zeros(hidden))
         self.w2 = nn.Parameter(torch.empty(d_model, hidden))
         self.b2 = nn.Parameter(torch.zeros(d_model))
-        nn.init.normal_(self.w1, std=0.02, generator=g)
-        nn.init.normal_(self.w2, std=0.02, generator=g)
+        # Xavier-normal init: a fixed std=0.02 ignores fan-in and explodes
+        # at D=5120 (output std ~5.5/loop -> logits in the tens of thousands).
+        nn.init.xavier_normal_(self.w1, generator=g)
+        nn.init.xavier_normal_(self.w2, generator=g)
 
         self.wq = nn.Parameter(torch.empty(d_model, d_model))
         self.wk = nn.Parameter(torch.empty(d_model, d_model))
         self.wv = nn.Parameter(torch.empty(d_model, d_model))
         for w in (self.wq, self.wk, self.wv):
-            nn.init.normal_(w, std=0.02, generator=g)
+            nn.init.xavier_normal_(w, generator=g)
 
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
         self.w_out = nn.Parameter(torch.empty(vocab_size, d_model))
         self.b_out = nn.Parameter(torch.zeros(vocab_size))
-        nn.init.normal_(self.w_out, std=0.02, generator=g)
+        nn.init.xavier_normal_(self.w_out, generator=g)
 
     @property
     def n_params(self) -> int:
@@ -84,7 +87,14 @@ class NCA3DAttn_LM(nn.Module):
         if signal is not None:
             states = states + signal * self.err_vec
         for _ in range(self.n_steps):
-            states = self._step(states, self.dropout)
+            if self.grad_checkpoint and self.training \
+                    and torch.is_grad_enabled():
+                # Recompute activations in backward: ~4x activation savings
+                # for +33% compute — what makes billion-tier fit in 16GB.
+                states = torch.utils.checkpoint.checkpoint(
+                    self._step, states, self.dropout, use_reentrant=False)
+            else:
+                states = self._step(states, self.dropout)
         return core.readout(states, self.w_out, self.b_out)
 
     @torch.no_grad()
