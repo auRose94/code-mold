@@ -558,6 +558,13 @@ def train(args):
         losses = jev.head_losses(head_logits, labels, kind=model.head_kind)
         return args.head_weight * sum(losses.values()) if losses else None
 
+    # A readout per band (field2d-attn, field2d-attn-jev): depth
+    # chooses the policy, where a shared readout blends the bands.
+    if args.band_readout and (len(depth_list) < 2 or depth_list[0] is None):
+        raise SystemExit("--band-readout needs --multi-depth with at least "
+                         "two bands")
+    band_depths = tuple(depth_list) if args.band_readout else ()
+
     # --- model ---
     if args.arch == "attn":
         from nca_lm.looped_model import LoopedLM
@@ -575,7 +582,7 @@ def train(args):
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
             grad_checkpoint=args.grad_checkpoint, clock=args.clock,
-            clock_read=args.clock_read,
+            clock_read=args.clock_read, band_depths=band_depths,
         )
     elif args.arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
@@ -594,7 +601,7 @@ def train(args):
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
             grad_checkpoint=args.grad_checkpoint, clock=args.clock,
-            clock_read=args.clock_read,
+            clock_read=args.clock_read, band_depths=band_depths,
             heads=head_names,
             tiers=args.tiers or max(2, len(band_gardens)),
             head_kind=args.head_kind,
@@ -1004,6 +1011,10 @@ if __name__ == "__main__":
                         "first STEPS steps (0 = none). Without it the rule "
                         "is the same at every step, so depth can only mean "
                         "'more settled'")
+    p.add_argument("--band-readout", action="store_true",
+                   help="field2d-attn: a readout per band of --multi-depth, "
+                        "so each depth says what it has to say in its own "
+                        "voice (vocab x d_model per band)")
     p.add_argument("--clock-read", action="store_true",
                    help="field2d-attn: the readout reads the settled state "
                         "through the last step's clock vector too, so the "

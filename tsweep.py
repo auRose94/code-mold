@@ -49,11 +49,12 @@ def build_model(arch: str, cfg: dict, n_steps: int):
         return NCA2D_LM(vocab_size=vocab, n_steps=n_steps,
                         grid_width=cfg.get("grid_width", 64), **kw)
     if arch == "field2d-attn":
-        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        from nca_lm.model_2d_attn import NCA2DAttn_LM, bands_from_config
         return NCA2DAttn_LM(vocab_size=vocab, n_steps=n_steps,
                             grid_width=cfg.get("grid_width", 64),
                             clock=cfg.get("clock", 0),
-                            clock_read=cfg.get("clock_read", False), **kw)
+                            clock_read=cfg.get("clock_read", False),
+                            band_depths=bands_from_config(cfg), **kw)
     if arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
         return NCA2DAttnMoE_LM(vocab_size=vocab, n_steps=n_steps,
@@ -61,10 +62,12 @@ def build_model(arch: str, cfg: dict, n_steps: int):
                                experts=cfg.get("experts", 8),
                                top_k=cfg.get("top_k", 1), **kw)
     if arch == "field2d-attn-jev":
+        from nca_lm.model_2d_attn import bands_from_config
         from nca_lm.model_2d_attn_jev import DEFAULT_HEADS, NCA2DAttnJev_LM
         return NCA2DAttnJev_LM(
             vocab_size=vocab, n_steps=n_steps, grid_width=cfg.get("grid_width", 64),
             clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
+            band_depths=bands_from_config(cfg),
             heads=[h for h in cfg.get("heads", "").split(",") if h]
                 or list(DEFAULT_HEADS),
             tiers=cfg.get("tiers", 0) or 2, head_kind=cfg.get("head_kind", "brier"), **kw)

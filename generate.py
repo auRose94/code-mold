@@ -34,7 +34,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
         )
     elif arch == "field2d-attn":
-        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        from nca_lm.model_2d_attn import NCA2DAttn_LM, bands_from_config
         model = NCA2DAttn_LM(
             vocab_size=ckpt["vocab_size"],
             d_model=cfg["d_model"], hidden=cfg["hidden"],
@@ -42,6 +42,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
             clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
+            band_depths=bands_from_config(cfg),
         )
     elif arch == "field2d-attn-moe":
         from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
@@ -54,6 +55,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
         )
     elif arch == "field2d-attn-jev":
+        from nca_lm.model_2d_attn import bands_from_config
         from nca_lm.model_2d_attn_jev import DEFAULT_HEADS, NCA2DAttnJev_LM
         model = NCA2DAttnJev_LM(
             vocab_size=ckpt["vocab_size"],
@@ -62,6 +64,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
             clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
+            band_depths=bands_from_config(cfg),
             heads=[h for h in cfg.get("heads", "").split(",") if h]
             or list(DEFAULT_HEADS),
             tiers=cfg.get("tiers", 0) or 2,
