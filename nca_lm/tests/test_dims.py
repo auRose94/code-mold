@@ -359,7 +359,9 @@ class TestGradCheckpoint:
                          n_steps=n_steps, grad_checkpoint=True)
         calls = []
         step = m._step
-        m._step = lambda states, dropout: (calls.append(1), step(states, dropout))[1]
+        # Records the index each call is given, so a test can check that the
+        # settling loop tells a step where it is.
+        m._step = lambda states, dropout, t=0: (calls.append(t), step(states, dropout, t))[1]
         return m, calls
 
     def test_ignored_outside_training(self):
@@ -368,14 +370,15 @@ class TestGradCheckpoint:
         m.eval()
         with torch.no_grad():
             m(torch.randint(0, 32, (1, 16)))
-        # Each step ran exactly once: nothing is recomputed at evaluation.
-        assert len(calls) == m.n_steps
+        # Each step ran exactly once, in order: nothing is recomputed at
+        # evaluation.
+        assert calls == list(range(m.n_steps))
 
         calls.clear()
         m.train()
         m(torch.randint(0, 32, (1, 16))).square().sum().backward()
         # In training every step runs once more, for its backward pass.
-        assert len(calls) == 2 * m.n_steps
+        assert sorted(calls) == sorted(2 * list(range(m.n_steps)))
 
     def test_segments_cover_every_step_once(self, monkeypatch):
         """Eight steps in segments of 3: three segments (3, 3, 2), each run
@@ -384,9 +387,9 @@ class TestGradCheckpoint:
         segments = []
         real = torch.utils.checkpoint.checkpoint
 
-        def spy(function, step, states, n, dropout, use_reentrant):
-            segments.append(n)
-            return real(function, step, states, n, dropout,
+        def spy(function, step, states, n, start, dropout, use_reentrant):
+            segments.append((start, n))
+            return real(function, step, states, n, start, dropout,
                         use_reentrant=use_reentrant)
 
         monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", spy)
@@ -394,5 +397,7 @@ class TestGradCheckpoint:
         m.ckpt_segment = 3
         m.train()
         m(torch.randint(0, 32, (1, 16))).square().sum().backward()
-        assert segments == [3, 3, 2]
-        assert len(calls) == 2 * 8
+        # Each segment starts where the last one stopped: a recomputed step
+        # is told the index it had in forward.
+        assert segments == [(0, 3), (3, 3), (6, 2)]
+        assert sorted(calls) == sorted(2 * list(range(8)))

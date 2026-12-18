@@ -136,9 +136,30 @@ def zero_init_rule(model) -> None:
         b2.zero_()
 
 
-def _plain_steps(step, states: torch.Tensor, n: int, dropout) -> torch.Tensor:
-    for _ in range(n):
-        states = step(states, dropout)
+def _indexed_steps(step, states: torch.Tensor, n: int, start: int,
+                   dropout) -> torch.Tensor:
+    for t in range(start, start + n):
+        states = step(states, dropout, t)
+    return states
+
+
+def settle_indexed(step, states: torch.Tensor, steps: int, dropout,
+                   segment: int) -> torch.Tensor:
+    """``settle_checkpointed`` for a step that also takes its index, as
+    ``step(states, dropout, t)``.
+
+    The index is an argument, never a counter the step keeps for itself: a
+    segment recomputed in backward has to see the same numbers it saw in
+    forward.
+    """
+    if segment <= 0:
+        return _indexed_steps(step, states, steps, 0, dropout)
+    done = 0
+    while done < steps:
+        n = min(segment, steps - done)
+        states = torch.utils.checkpoint.checkpoint(
+            _indexed_steps, step, states, n, done, dropout, use_reentrant=False)
+        done += n
     return states
 
 
@@ -153,15 +174,8 @@ def settle_checkpointed(step, states: torch.Tensor, steps: int, dropout,
     states then grow with the depth (T x B x L x D floats). k=4 keeps a
     quarter of them for the same recomputation. The maths is unchanged.
     """
-    if segment <= 0:
-        return _plain_steps(step, states, steps, dropout)
-    done = 0
-    while done < steps:
-        n = min(segment, steps - done)
-        states = torch.utils.checkpoint.checkpoint(
-            _plain_steps, step, states, n, dropout, use_reentrant=False)
-        done += n
-    return states
+    return settle_indexed(lambda s, d, _t: step(s, d), states, steps, dropout,
+                          segment)
 
 
 def readout(states: torch.Tensor, w_out: torch.Tensor,

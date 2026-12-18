@@ -23,3 +23,6 @@ __pycache__/
 # data/distilled_pairs.jsonl — the Qwen-distilled instruction pairs
 # data/tsweep*.json, data/depth-analysis.json — sweep and analysis results
 # data/*.png — figures
+
+# Reproducible from its seed (python3 -m nca_lm.tiers).
+data/tiers/
