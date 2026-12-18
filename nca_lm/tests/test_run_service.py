@@ -28,6 +28,15 @@ class TestArchFromArgs:
         assert sh("arch_from_args --note arch --arch field4d").stdout.strip() == "field4d"
 
 
+class TestCkptDirFromArgs:
+    def test_reads_space_and_equals_forms(self):
+        assert sh("ckpt_dir_from_args --arch field3d-attn --ckpt-dir data/big").stdout.strip() == "data/big"
+        assert sh("ckpt_dir_from_args --ckpt-dir=data/big").stdout.strip() == "data/big"
+
+    def test_defaults_to_data(self):
+        assert sh("ckpt_dir_from_args --arch field3d-attn").stdout.strip() == "data"
+
+
 class TestIsComplete:
     def test_only_own_marker_or_the_manual_switch_completes(self, tmp_path):
         (tmp_path / "data").mkdir()
@@ -36,6 +45,14 @@ class TestIsComplete:
         assert sh("is_complete field4d", cwd=tmp_path).returncode != 0
         (tmp_path / "data" / "TRAINING_COMPLETE-field4d").touch()
         assert sh("is_complete field4d", cwd=tmp_path).returncode == 0
+
+    def test_a_run_with_its_own_checkpoint_dir_is_completed_there_only(self, tmp_path):
+        (tmp_path / "data").mkdir()
+        (tmp_path / "big").mkdir()
+        (tmp_path / "data" / "TRAINING_COMPLETE-field3d-attn").touch()   # a paused run's
+        assert sh("is_complete field3d-attn big", cwd=tmp_path).returncode != 0
+        (tmp_path / "big" / "TRAINING_COMPLETE-field3d-attn").touch()
+        assert sh("is_complete field3d-attn big", cwd=tmp_path).returncode == 0
 
     def test_unsuffixed_marker_stops_every_supervisor(self, tmp_path):
         (tmp_path / "data").mkdir()
@@ -76,11 +93,13 @@ open("data/runs", "w").write(str(runs))
 print(f"fake trainer run {runs}", flush=True)
 assert sys.argv[1] == "--resume", sys.argv          # supervisor must resume
 arch = sys.argv[sys.argv.index("--arch") + 1]
+ckpt = sys.argv[sys.argv.index("--ckpt-dir") + 1] if "--ckpt-dir" in sys.argv else "data"
 if os.path.exists("data/FAIL_TWICE") and runs < 3:
     sys.exit(1)                                       # crash: must be relaunched
 if os.path.exists("data/HANG_ONCE") and runs == 1:
     time.sleep(3600)                                  # hung: watchdog must kill it
-open(f"data/TRAINING_COMPLETE-{arch}", "w").write("done")
+os.makedirs(ckpt, exist_ok=True)
+open(f"{ckpt}/TRAINING_COMPLETE-{arch}", "w").write("done")
 '''
 
 
@@ -128,6 +147,17 @@ class TestSupervise:
         assert (tmp_path / "data" / "runs").read_text() == "2"
         log = (tmp_path / "data" / "svc.log").read_text()
         assert "STALL" in log and "killing trainer" in log
+
+    def test_a_run_with_its_own_checkpoint_dir_ignores_an_older_runs_marker(self, fake_box):
+        # Same --arch as a finished run: its marker in data/ must not stop the
+        # new one, whose own marker then lives in its checkpoint directory.
+        tmp_path, _ = fake_box
+        (tmp_path / "data" / "TRAINING_COMPLETE-field4d").write_text("done")
+        proc = run_supervisor(fake_box, "--ckpt-dir", "big")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (tmp_path / "data" / "runs").read_text() == "1"
+        assert (tmp_path / "big" / "TRAINING_COMPLETE-field4d").exists()
+        assert "big/TRAINING_COMPLETE-field4d found" in (tmp_path / "data" / "svc.log").read_text()
 
     def test_exits_at_once_when_already_complete(self, fake_box):
         tmp_path, env = fake_box

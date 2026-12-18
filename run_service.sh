@@ -15,7 +15,10 @@
 #
 # Several supervisors may share a data directory, one per --arch. Each
 # watches only its own trainer (killed by pid, never by name pattern) and
-# its own data/TRAINING_COMPLETE-<arch> marker, so give each its own NCA_LOG.
+# its own TRAINING_COMPLETE-<arch> marker in its checkpoint directory
+# (train.py --ckpt-dir; data/ by default), so give each its own NCA_LOG.
+# A run that shares an --arch with a paused one must be given its own
+# --ckpt-dir: --resume would otherwise load the other run's checkpoint.
 # An unsuffixed data/TRAINING_COMPLETE stops every supervisor: that is the
 # manual off switch.
 
@@ -29,8 +32,18 @@ arch_from_args() {
   echo field  # train.py's default
 }
 
+ckpt_dir_from_args() {
+  local prev
+  for a in "$@"; do
+    if [ "$prev" = "--ckpt-dir" ]; then echo "$a"; return; fi
+    if [[ "$a" == --ckpt-dir=* ]]; then echo "${a#--ckpt-dir=}"; return; fi
+    prev="$a"
+  done
+  echo data
+}
+
 is_complete() {
-  [ -f "data/TRAINING_COMPLETE-$1" ] || [ -f data/TRAINING_COMPLETE ]
+  [ -f "${2:-data}/TRAINING_COMPLETE-$1" ] || [ -f data/TRAINING_COMPLETE ]
 }
 
 kill_tree() {
@@ -47,12 +60,13 @@ supervise() {
   local stall_limit="${NCA_STALL_MINUTES:-15}"
   local poll="${NCA_POLL_SECONDS:-60}"
   local backoff="${NCA_BACKOFF_SECONDS:-60}"
-  local arch marker tpid before now stall started code
+  local arch ckpt marker tpid before now stall started code
   arch=$(arch_from_args "$@")
-  marker="data/TRAINING_COMPLETE-$arch"
-  echo "$(date) supervisor start (device $device, arch $arch, log $log)" | tee -a "$log"
+  ckpt=$(ckpt_dir_from_args "$@")
+  marker="$ckpt/TRAINING_COMPLETE-$arch"
+  echo "$(date) supervisor start (device $device, arch $arch, log $log, checkpoint dir $ckpt)" | tee -a "$log"
   while true; do
-    if is_complete "$arch"; then
+    if is_complete "$arch" "$ckpt"; then
       echo "$(date) $marker found — supervisor exiting" | tee -a "$log"
       return 0
     fi
