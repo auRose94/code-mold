@@ -129,6 +129,79 @@ class TestRobustStats:
         assert s["runaway"] == 1.0
 
 
+class TestOctavePairs:
+    def test_every_octave_and_the_full_span(self):
+        assert da.octave_pairs([8, 16, 32, 48, 64, 128]) == [
+            (8, 16), (16, 32), (32, 64), (64, 128), (8, 128)]
+
+    def test_two_bands_are_their_own_span(self):
+        assert da.octave_pairs([8, 16]) == [(8, 16)]
+        assert da.octave_pairs([8, 16, 32]) == [(8, 16), (16, 32), (8, 32)]
+
+
+class TestGateStats:
+    def _case(self):
+        # 1,000 settled positions at 2 nats in both bands that did not grow;
+        # 10 that run away at the deep band, cost 3 nats at the shallow one,
+        # and grew e^5 since it.
+        nll_s = torch.cat([torch.full((1000,), 2.0), torch.full((10,), 3.0)])
+        nll_d = torch.cat([torch.full((1000,), 2.1), torch.full((10,), 1e6)])
+        growth = torch.cat([torch.full((1000,), 0.05), torch.full((10,), 5.0)])
+        return nll_s, nll_d, growth
+
+    def test_a_gate_on_separated_growth_matches_the_oracle(self):
+        nll_s, nll_d, growth = self._case()
+        g = da.gate_stats(nll_s, nll_d, growth)
+        assert g["hot"] == 10 and g["hot_share"] == pytest.approx(10 / 1010)
+        assert g["shallow_at_hot"] == {"median_nll": 3.0, "mean_nll": 3.0, "share_hot": 0.0}
+        assert g["gate"]["missed"] == 0 and g["gate"]["false_alarms"] == 0
+        assert 0.05 < g["gate"]["threshold"] < 5.0
+        expected = math.exp((1000 * 2.1 + 10 * 3.0) / 1010)
+        assert g["oracle"]["capped_ppl"] == pytest.approx(expected)
+        assert g["gate"]["gated"]["capped_ppl"] == pytest.approx(expected)
+        assert g["oracle"]["runaway"] == g["gate"]["gated"]["runaway"] == 0.0
+        assert g["deep"]["capped_ppl"] > g["oracle"]["capped_ppl"]
+
+    def test_without_runaways_there_is_nothing_to_gate(self):
+        g = da.gate_stats(torch.full((50,), 2.0), torch.full((50,), 2.0), torch.zeros(50))
+        assert g["hot"] == 0 and "gate" not in g and "oracle" not in g
+
+    def test_overlapping_growth_costs_exactly_one_error(self):
+        # A runaway that grew less than one ordinary position did: whichever
+        # way the threshold goes, it is wrong about one of the two.
+        nll_s = torch.tensor([2.0] * 100 + [3.0])
+        nll_d = torch.tensor([2.0] * 100 + [1e6])
+        growth = torch.tensor([0.0] * 100 + [4.9])
+        growth[7] = 5.0                       # an ordinary position that grew more
+        g = da.gate_stats(nll_s, nll_d, growth)
+        assert g["gate"]["missed"] + g["gate"]["false_alarms"] == 1
+
+    def test_first_seen_counts_no_step_before_the_shallow_band(self):
+        # One ordinary, one hot position, five steps; the shallow band is step 2.
+        nll_s, nll_d = torch.tensor([2.0, 3.0]), torch.tensor([2.0, 1e6])
+        from_shallow = torch.tensor([[9.0, 9.0], [9.0, 9.0], [1.0, 1.0],
+                                     [1.0, 5.0], [1.0, 9.0]])   # rows: steps 0..4
+        g = da.gate_stats(nll_s, nll_d, torch.log(from_shallow[-1]), from_shallow, 2)
+        # Halfway (in log) between the ordinary position's growth and the runaway's.
+        assert g["gate"]["threshold"] == pytest.approx(math.log(9.0) / 2, abs=1e-4)
+        assert g["first_seen"] == {"hot_share": 1.0, "hot_median_step": 3.0,
+                                   "hot_min_step": 3.0, "ordinary_share": 0.0}
+
+
+class TestStateNorms:
+    def test_matches_the_trajectory(self):
+        torch.manual_seed(0)
+        m = NCA2D_LM(vocab_size=32, d_model=8, hidden=8, grid_width=8, n_steps=4).eval()
+        x = torch.randint(0, 32, (2, 16))
+        norms = da.state_norms(m, x, 5)
+        assert norms.shape == (6, 2, 16) and norms.dtype == torch.float64
+        assert torch.allclose(norms, da.state_trajectory(m, x, 5).norm(dim=-1))
+
+    def test_rejects_other_archs(self):
+        with pytest.raises(ValueError):
+            da.state_norms(torch.nn.Identity(), torch.zeros(1, 1, dtype=torch.long), 1)
+
+
 class TestNllByContext:
     def test_buckets_by_rows_of_context(self):
         width, L = 4, 16
@@ -186,10 +259,13 @@ class TestAnalyseDepths:
         assert r["native"]["n_positions"] == 18 * 32
         assert len(r["native"]["bands"]["ppl"]) == 2
         assert set(r["native"]["by_context"]) == {"2", "4"}
+        gate = r["native"]["gate"]["2->4"]            # the one octave; its own span
+        assert gate["n"] == 18 * 32 and gate["hot"] <= gate["n"]
         lc = r["long_context"]
         assert lc["seq_len"] == 64 and lc["n_windows"] == 4
         assert lc["deep"]["from_col"] == 16
         assert len(lc["deep"]["ppl"]) == 2
+        assert lc["gate"]["2->4"]["n"] == 4 * 64
 
 
 class TestClean:
