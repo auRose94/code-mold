@@ -1,0 +1,138 @@
+import random
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from nca_lm.model_2d import NCA2D_LM
+from nca_lm.model_4d_attn import NCA4DAttn_LM
+from train import DEPTH_CAPABLE, band_step, band_weights, parse_depths
+
+
+def small4d(**kw):
+    m = NCA4DAttn_LM(vocab_size=48, d_model=8, hidden=12, grid_width=4,
+                     grid_height=2, grid_depth=2, grid_layers=2, n_steps=3, **kw)
+    # Scale the rule so trajectories differ per step: std=0.02 weights make
+    # every depth look alike and the checks vacuous.
+    with torch.no_grad():
+        m.w1.mul_(4.0)
+        m.w2.mul_(2.0)
+        for w in (m.wq, m.wk, m.wv):
+            w.mul_(3.0)
+    return m.eval()
+
+
+class TestNCA4DAttn:
+    def test_rule_sees_42_cells_and_counts_params(self):
+        m = small4d()
+        V, D, H = 48, 8, 12
+        assert m.w1.shape == (H, 42 * D)
+        expected = (V * D + D + H * 42 * D + H + D * H + D + 3 * D * D
+                    + V * D + V)
+        assert m.n_params == expected
+        assert m.arch == "field4d-attn"
+
+    def test_forward_shape_and_steps_override(self):
+        m = small4d()
+        x = torch.randint(0, 48, (2, 16))
+        assert m(x).shape == (2, 16, 48)
+        assert torch.equal(m(x), m(x, steps=3))
+        assert not torch.allclose(m(x, steps=3), m(x, steps=1))
+
+    def test_generation_is_exact_incremental(self):
+        m = small4d()
+        torch.manual_seed(0)
+        prompt = torch.randint(0, 48, (1, 16))
+        out = m.generate(prompt, max_new_tokens=6, temperature=0.0)
+        # Greedy generation must equal recomputing the whole sequence.
+        full = m(out[:, :-1]).argmax(dim=-1)
+        assert torch.equal(out[0, 16:], full[0, 15:])
+
+    def test_zero_signal_leaves_the_model_unchanged(self):
+        m = small4d()
+        x = torch.randint(0, 48, (2, 16))
+        with torch.no_grad():
+            m.err_vec.normal_()
+        assert torch.allclose(m(x), m(x, signal=torch.zeros(2, 16, 1)))
+
+
+class TestParseDepthsAndWeights:
+    def test_parse(self):
+        assert parse_depths("8,16,32") == [8, 16, 32]
+        assert parse_depths(None) == [None]
+
+    def test_inv_depth_sampling_equalises_cost_per_band(self):
+        depths = [8, 16, 32, 64, 128]
+        p = band_weights(depths, "inv")
+        assert sum(p) == pytest.approx(1.0)
+        # Each band's expected loop-steps p_i * T_i is identical...
+        assert len({round(pi * d, 9) for pi, d in zip(p, depths)}) == 1
+        # ...so total expected depth grows with the band count, not the max.
+        expected = sum(pi * d for pi, d in zip(p, depths))
+        assert expected / 8 == pytest.approx(2.58, abs=0.01)   # not 31x
+        assert sum(depths) / 8 == pytest.approx(31.0)
+
+    def test_uniform_and_unknown_mode(self):
+        assert band_weights([8, 16], "uniform") == [0.5, 0.5]
+        with pytest.raises(ValueError):
+            band_weights([8, 16], "nope")
+
+    def test_every_depth_capable_arch_builds(self):
+        import tsweep
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 8, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        for arch in DEPTH_CAPABLE:
+            assert tsweep.build_model(arch, cfg, 2) is not None
+
+
+def grads_of(model, x, y, steps):
+    """Gradients of one band's full loss. Overwrites .grad as a side effect."""
+    model.zero_grad()
+    F.cross_entropy(model(x, steps=steps).reshape(-1, 48), y.reshape(-1)).backward()
+    return {n: p.grad.clone() for n, p in model.named_parameters()}
+
+
+def snap(model):
+    return {n: p.grad.clone() for n, p in model.named_parameters()}
+
+
+class TestBandStep:
+    def _setup(self):
+        torch.manual_seed(1)
+        m = NCA2D_LM(vocab_size=48, d_model=8, hidden=12, grid_width=4, n_steps=3)
+        with torch.no_grad():
+            m.w1.mul_(4.0)
+            m.w2.mul_(2.0)
+        m.eval()
+        return m, torch.randint(0, 48, (2, 16)), torch.randint(0, 48, (2, 16))
+
+    @staticmethod
+    def ce(m, x, y, steps):
+        return F.cross_entropy(m(x, steps=steps).reshape(-1, 48), y.reshape(-1)).item()
+
+    def test_single_depth_matches_plain_cross_entropy(self):
+        m, x, y = self._setup()
+        loss = band_step(m, x, y, [None], None, random.Random(0))
+        assert loss == pytest.approx(self.ce(m, x, y, None), rel=1e-5)
+
+    def test_every_band_equals_the_mean_of_separate_backward_passes(self):
+        m, x, y = self._setup()
+        m.zero_grad()
+        loss = band_step(m, x, y, [1, 3], None, random.Random(0))
+        got = snap(m)                      # capture before the reference pass
+        g1, g3 = grads_of(m, x, y, 1), grads_of(m, x, y, 3)
+        assert got["w1"].abs().sum() > 0   # non-vacuous: gradients flowed
+        for n, grad in got.items():
+            assert torch.allclose(grad, (g1[n] + g3[n]) / 2, atol=1e-7), n
+        assert loss == pytest.approx((self.ce(m, x, y, 1) + self.ce(m, x, y, 3)) / 2,
+                                     rel=1e-4)
+
+    def test_sampled_band_uses_the_drawn_depth_only(self):
+        m, x, y = self._setup()
+        m.zero_grad()
+        loss = band_step(m, x, y, [1, 3], [1.0, 0.0], random.Random(0))
+        got = snap(m)
+        ref = grads_of(m, x, y, 1)
+        for n, grad in got.items():
+            assert torch.allclose(grad, ref[n], atol=1e-7), n
+        assert loss == pytest.approx(self.ce(m, x, y, 1), rel=1e-4)

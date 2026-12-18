@@ -81,12 +81,18 @@ class NCA3DAttn_LM(nn.Module):
         return states + delta
 
     def forward(self, idx: torch.Tensor,
-                signal: torch.Tensor | None = None) -> torch.Tensor:
-        """Teacher-forced logits; ``signal`` (B, L, 1) flags error cells."""
+                signal: torch.Tensor | None = None,
+                steps: int | None = None) -> torch.Tensor:
+        """Teacher-forced logits; ``signal`` (B, L, 1) flags error cells.
+
+        ``steps`` overrides the settling depth (multi-band training and
+        inference-time compute); ``None`` means the trained depth.
+        """
+        loops = self.n_steps if steps is None else max(1, steps)
         states = self.emb(idx)
         if signal is not None:
             states = states + signal * self.err_vec
-        for _ in range(self.n_steps):
+        for _ in range(loops):
             if self.grad_checkpoint and self.training \
                     and torch.is_grad_enabled():
                 # Recompute activations in backward: ~4x activation savings

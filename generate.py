@@ -63,6 +63,19 @@ def load_model(path: str | None = None, device: str = "cuda",
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
             use_signal=cfg.get("use_signal", False),
         )
+    elif arch == "field4d-attn":
+        from nca_lm.model_4d_attn import NCA4DAttn_LM
+        model = NCA4DAttn_LM(
+            vocab_size=ckpt["vocab_size"],
+            d_model=cfg["d_model"], hidden=cfg["hidden"],
+            grid_width=cfg.get("grid_width", 8),
+            grid_height=cfg.get("grid_height", 4),
+            grid_depth=cfg.get("grid_depth", 4),
+            grid_layers=cfg.get("grid_layers", 2),
+            n_steps=max(1, cfg["steps"]),
+            dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
+            use_signal=cfg.get("use_signal", False),
+        )
     elif arch == "field4d":
         from nca_lm.model_4d import NCA4D_LM
         model = NCA4D_LM(

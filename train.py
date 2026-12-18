@@ -7,6 +7,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import glob
 import math
 import os
@@ -44,6 +45,64 @@ def marker_path_for(arch: str) -> str:
     return os.path.join(DATA_DIR, f"TRAINING_COMPLETE-{arch}")
 
 
+# Arches whose forward accepts a ``steps`` override (multi-band capable).
+DEPTH_CAPABLE = ("field2d", "field3d-attn", "field4d-attn")
+
+
+def parse_depths(spec: str | None) -> list:
+    """'8,16,32' -> [8, 16, 32]; None -> [None], the model's own depth."""
+    return [int(d) for d in spec.split(",")] if spec else [None]
+
+
+def band_weights(depths: list, mode: str) -> list:
+    """Sampling probabilities over the bands.
+
+    ``uniform``: every band equally likely. ``inv``: proportional to
+    1/depth, so every band costs the same expected compute and the total
+    grows with the number of bands, not with the deepest one (five octaves
+    8..128 cost 2.6x a single band, not 31x).
+    """
+    if mode == "uniform":
+        w = [1.0] * len(depths)
+    elif mode == "inv":
+        w = [1.0 / d for d in depths]
+    else:
+        raise ValueError(f"unknown band sampling {mode!r}")
+    total = sum(w)
+    return [x / total for x in w]
+
+
+def band_step(model, x, y, depths: list, weights, rng: "random.Random",
+              bf16: bool = False) -> float:
+    """One optimizer step's forward and backward. Returns the loss value.
+
+    Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
+    ``depths == [None]`` trains at the model's own depth. With ``weights``
+    None, every band is anchored every step and each band's graph is freed
+    as soon as it has backpropagated (peak memory: one band, not all of
+    them). With weights, one band is drawn per step, so the expected cost
+    is sum_i p_i * T_i rather than sum_i T_i.
+    """
+    ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
+           if bf16 else contextlib.nullcontext())
+    if depths == [None]:
+        with ctx:
+            loss = F.cross_entropy(model(x).flatten(0, 1), y.reshape(-1))
+        loss.backward()
+        return loss.item()
+    chosen = ([depths[rng.choices(range(len(depths)), weights)[0]]]
+              if weights else depths)
+    total = 0.0
+    for d in chosen:
+        with ctx:
+            logits = model(x, steps=d)
+            part = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                   y.reshape(-1)) / len(chosen)
+        part.backward()
+        total += part.item()
+    return total
+
+
 def get_device() -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -71,14 +130,25 @@ def train(args):
         if not shard_paths:
             raise SystemExit(f"no shards in {args.shards_dir}")
         full_ds = ShardDataset(shard_paths, seq_len=args.seq_len)
-        # Hold out the tail ~5% of windows as validation.
-        n_val = max(1, int(full_ds.total * 0.05))
-        split = full_ds.total - n_val
-        train_ds = torch.utils.data.Subset(full_ds, range(0, split))
-        val_ds = torch.utils.data.Subset(full_ds, range(split, full_ds.total))
-        ds, vds = train_ds, val_ds
-        print(f"shards: {len(shard_paths)} files, {full_ds.total:,} windows "
-              f"({len(val_ds):,} val)")
+        if getattr(args, "val_shards_dir", None):
+            # A garden with a package-level holdout: validation is its own
+            # shard directory, never the tail of the training stream.
+            val_paths = sorted(glob.glob(os.path.join(args.val_shards_dir,
+                                                      "shard_*.npy")))
+            if not val_paths:
+                raise SystemExit(f"no shards in {args.val_shards_dir}")
+            ds, vds = full_ds, ShardDataset(val_paths, seq_len=args.seq_len)
+            print(f"shards: {len(shard_paths)} train files ({len(ds):,} windows), "
+                  f"{len(val_paths)} holdout files ({len(vds):,} val windows)")
+        else:
+            # Hold out the tail ~5% of windows as validation.
+            n_val = max(1, int(full_ds.total * 0.05))
+            split = full_ds.total - n_val
+            train_ds = torch.utils.data.Subset(full_ds, range(0, split))
+            val_ds = torch.utils.data.Subset(full_ds, range(split, full_ds.total))
+            ds, vds = train_ds, val_ds
+            print(f"shards: {len(shard_paths)} files, {full_ds.total:,} windows "
+                  f"({len(val_ds):,} val)")
     elif args.only_distilled:
         # SFT mode: train only on distilled pairs, packed into one stream.
         import json as _json
@@ -114,7 +184,9 @@ def train(args):
         text = download_corpus()
         print(f"corpus: {len(text):,} chars")
 
-    tok_path = os.path.join(DATA_DIR, f"bpe-{args.vocab}.json")
+    # A garden ships its own tokenizer; never retrain one on other text.
+    tok_path = (getattr(args, "tokenizer", None)
+                or os.path.join(DATA_DIR, f"bpe-{args.vocab}.json"))
     if os.path.exists(tok_path):
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(tok_path)
@@ -156,16 +228,23 @@ def train(args):
     )
     print(f"train windows: {len(ds):,}  val windows: {len(vds):,}  batch: {args.batch}")
 
-    # Settling depths to anchor simultaneously (multi-band training).
-    depth_list = ([int(d) for d in args.multi_depth.split(",")]
-                  if args.multi_depth else [None])
-    if args.multi_depth and args.arch != "field2d":
-        print("warning: multi-depth anchoring currently only supports "
-              "arch=field2d; using single depth")
+    # Settling depths to anchor (multi-band training).
+    depth_list = parse_depths(args.multi_depth)
+    if len(depth_list) > 1 and args.arch not in DEPTH_CAPABLE:
+        print(f"warning: multi-depth anchoring needs a depth-capable arch "
+              f"{DEPTH_CAPABLE}; arch={args.arch} trains at a single depth")
         depth_list = [None]
+    band_probs = None
+    band_rng = random.Random(args.seed)
     if len(depth_list) > 1:
-        print(f"multi-band training: anchoring at settling depths "
-              f"{depth_list} every batch")
+        sampling = getattr(args, "band_sampling", "all")
+        if sampling != "all":
+            band_probs = band_weights(depth_list, sampling)
+        print("multi-band training: depths "
+              f"{depth_list}, "
+              + (f"one band per step with probabilities "
+                 f"{[round(p, 3) for p in band_probs]}" if band_probs
+                 else "every band every step"))
 
     @torch.no_grad()
     def evaluate(steps=None) -> float:
@@ -173,8 +252,7 @@ def train(args):
         total, n = 0.0, 0
         for x, y in vdl:
             x, y = x.to(device), y.to(device)
-            kw = {"steps": steps} if (steps is not None
-                                      and args.arch == "field2d") else {}
+            kw = {"steps": steps} if steps is not None else {}
             logits = model(x, **kw)
             loss = F.cross_entropy(
                 logits.reshape(-1, logits.size(-1)), y.reshape(-1))
@@ -215,6 +293,16 @@ def train(args):
             vocab_size=tok.get_vocab_size(),
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, grid_height=args.grid_height,
+            n_steps=max(1, args.steps), dropout=args.dropout,
+            seed=args.seed, grad_checkpoint=args.grad_checkpoint,
+        )
+    elif args.arch == "field4d-attn":
+        from nca_lm.model_4d_attn import NCA4DAttn_LM
+        model = NCA4DAttn_LM(
+            vocab_size=tok.get_vocab_size(),
+            d_model=args.d_model, hidden=args.hidden,
+            grid_width=args.grid_width, grid_height=args.grid_height,
+            grid_depth=args.grid_depth, grid_layers=args.grid_layers,
             n_steps=max(1, args.steps), dropout=args.dropout,
             seed=args.seed, grad_checkpoint=args.grad_checkpoint,
         )
@@ -259,6 +347,9 @@ def train(args):
         "field4d": (f"arch=field4d grid={args.grid_width}x{args.grid_height}x"
                     f"{args.grid_depth}x{args.grid_layers} steps={args.steps} "
                     f"(reach ~{args.steps * args.grid_width * args.grid_height * args.grid_depth} tokens)"),
+        "field4d-attn": (f"arch=field4d-attn grid={args.grid_width}x"
+                         f"{args.grid_height}x{args.grid_depth}x{args.grid_layers} "
+                         f"steps={args.steps} +attention-hop"),
     }.get(args.arch, f"arch=field radius={args.radius} steps={args.steps}")
     print(f"model params: {count_params(model):,}")
     print(f"architecture: d_model={args.d_model} hidden={args.hidden} {arch_desc}")
@@ -334,34 +425,21 @@ def train(args):
         epoch_batches = 0
         for x, y in dl_iter:
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            with torch.autocast("cuda", dtype=torch.bfloat16,
-                                enabled=bf16_enabled):
-                if len(depth_list) == 1 and depth_list[0] is None:
-                    logits = model(x)                       # (B, L, V)
-                    loss = F.cross_entropy(
-                        logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-                else:
-                    # Multi-band: anchor the same weights at every settling
-                    # depth — the field must stay coherent across the band.
-                    loss = 0.0
-                    for d in depth_list:
-                        logits = model(x, steps=d)
-                        loss = loss + F.cross_entropy(
-                            logits.reshape(-1, logits.size(-1)),
-                            y.reshape(-1))
-                    loss = loss / len(depth_list)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            # Single band, every band each step, or one sampled band — the
+            # same weights must stay coherent wherever they are anchored.
+            loss = band_step(model, x, y, depth_list, band_probs, band_rng,
+                             bf16=bf16_enabled)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
-            total_loss += loss.item()
+            total_loss += loss
             step += 1
             epoch_batches += 1
             steps_into_epoch += 1
             if step % 50 == 0:
-                ppl = math.exp(min(loss.item(), 20))
-                print(f"  step {step:>6}  loss {loss.item():.4f}  ppl {ppl:.1f}  "
+                ppl = math.exp(min(loss, 20))
+                print(f"  step {step:>6}  loss {loss:.4f}  ppl {ppl:.1f}  "
                       f"lr {sched.get_last_lr()[0]:.2e}  "
                       f"({time.time()-t0:.0f}s)", flush=True)
             if args.save_every and step % args.save_every == 0:
@@ -435,7 +513,8 @@ if __name__ == "__main__":
     p.add_argument("--shards-dir", type=str, default=None,
                    help="token shard dir from data_pipeline (overrides corpus)")
     p.add_argument("--arch", choices=["field", "attn", "field2d", "field2d-attn",
-                                      "field3d", "field3d-attn", "field4d"],
+                                      "field3d", "field3d-attn", "field4d",
+                                      "field4d-attn"],
                    default="field")
     p.add_argument("--grid-width", type=int, default=64,
                    help="2D/3D/4D wrapped-grid width")
@@ -479,8 +558,19 @@ if __name__ == "__main__":
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="activation checkpointing (big models, small VRAM)")
     p.add_argument("--multi-depth", type=str, default=None,
-                   help="comma-separated settling depths to anchor every "
-                        "batch, e.g. 8,16,32 (arch=field2d)")
+                   help="comma-separated settling depths to anchor, e.g. "
+                        "8,16,32 (depth-capable arches only)")
+    p.add_argument("--band-sampling", choices=["all", "uniform", "inv"],
+                   default="all",
+                   help="all: every band every step (cost = sum of depths). "
+                        "uniform: one random band per step. inv: one band per "
+                        "step with probability proportional to 1/depth, so "
+                        "cost grows with the number of bands, not the deepest")
+    p.add_argument("--val-shards-dir", type=str, default=None,
+                   help="separate validation shard dir (a garden's package-"
+                        "level holdout); default: the tail 5% of --shards-dir")
+    p.add_argument("--tokenizer", type=str, default=None,
+                   help="tokenizer JSON (a garden's own); default: data/bpe-<vocab>.json")
     p.add_argument("--num-workers", type=int, default=2,
                    help="DataLoader workers; 0 avoids worker deadlocks "
                         "(mmap shard datasets barely need them)")

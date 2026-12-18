@@ -55,11 +55,14 @@ class NCA4D_LM(nn.Module):
     def rule_params(self):
         return (self.w1, self.b1, self.w2, self.b2)
 
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
+    def forward(self, idx: torch.Tensor,
+                steps: int | None = None) -> torch.Tensor:
+        """Teacher-forced logits; ``steps`` overrides the settling depth."""
+        loops = self.n_steps if steps is None else max(1, steps)
         states = self.emb(idx)
         states = core_4d.settle_4d(states, self.grid_width, self.grid_height,
                                    self.grid_depth, self.rule_params(),
-                                   self.n_steps, dropout=self.dropout)
+                                   loops, dropout=self.dropout)
         return core.readout(states, self.w_out, self.b_out)
 
     @torch.no_grad()

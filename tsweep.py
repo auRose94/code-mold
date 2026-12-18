@@ -69,6 +69,13 @@ def build_model(arch: str, cfg: dict, n_steps: int):
                         grid_height=cfg.get("grid_height", 4),
                         grid_depth=cfg.get("grid_depth", 4),
                         grid_layers=cfg.get("grid_layers", 2), **kw)
+    if arch == "field4d-attn":
+        from nca_lm.model_4d_attn import NCA4DAttn_LM
+        return NCA4DAttn_LM(vocab_size=vocab, n_steps=n_steps,
+                            grid_width=cfg.get("grid_width", 8),
+                            grid_height=cfg.get("grid_height", 4),
+                            grid_depth=cfg.get("grid_depth", 4),
+                            grid_layers=cfg.get("grid_layers", 2), **kw)
     raise ValueError(f"unknown arch {arch}")
 
 
