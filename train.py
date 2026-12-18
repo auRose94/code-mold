@@ -604,7 +604,12 @@ def train(args):
 
         epoch_loss = total_loss / max(counted_steps, 1)
         steps_into_epoch = 0
-        vals = [evaluate(d) for d in depth_list]
+        # A large model's whole holdout takes hours; a fixed head of it scores
+        # every epoch the same way, and the mid-flight points already use it.
+        epoch_batches = (math.ceil(args.epoch_eval_windows / args.batch)
+                         if args.epoch_eval_windows else None)
+        vals = [evaluate(d, epoch_batches, head_loader() if epoch_batches else None)
+                for d in depth_list]
         val_loss = model_score(vals)
         report(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f} ", vals,
                f"  ({time.time()-t0:.0f}s)")
@@ -700,6 +705,9 @@ if __name__ == "__main__":
     p.add_argument("--ckpt-dir", default=None,
                    help="where the rolling checkpoint and completion marker "
                         "live (default: data/)")
+    p.add_argument("--epoch-eval-windows", type=int, default=0,
+                   help="score each epoch on this many holdout windows instead "
+                        "of all of them (0 = all)")
     p.add_argument("--save-every", type=int, default=500,
                    help="mid-epoch checkpoint interval in steps (0=off)")
     p.add_argument("--eval-every", type=int, default=0,

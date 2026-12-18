@@ -403,7 +403,8 @@ reboots.
 - `train.py` — training loop (`--corpus books|code`, `--arch`, `--shards-dir`,
   `--multi-depth`, `--band-sampling`, `--band-loss-clamp`, `--eval-every`,
   `--val-shards-dir`, `--tokenizer`, `--resume`, `--bf16`, `--optim8bit`,
-  `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`, `--zero-init-rule`)
+  `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`, `--epoch-eval-windows`,
+  `--zero-init-rule`)
 - `run_service.sh` — self-healing supervisor
 - `run_ab.sh` — the matched-parameter topology A/B
 - `bench_fit.py` — does a shape fit this GPU? memory, tokens/s, per depth
