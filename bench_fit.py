@@ -47,6 +47,10 @@ def main():
     ap.add_argument("--grid-depth", type=int, default=4,
                     help="4D only: cells per column of a layer")
     ap.add_argument("--grid-layers", type=int, default=2, help="4D only")
+    ap.add_argument("--experts", type=int, default=8,
+                    help="field2d-attn-moe only: experts in the rule mixture")
+    ap.add_argument("--top-k", type=int, default=1,
+                    help="field2d-attn-moe only: experts routed per cell")
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--batch", type=int, default=4)
@@ -65,6 +69,7 @@ def main():
     cfg = {"vocab": args.vocab, "d_model": args.d_model, "hidden": args.hidden,
            "grid_width": args.grid_width, "grid_height": args.grid_height,
            "grid_depth": args.grid_depth, "grid_layers": args.grid_layers,
+           "experts": args.experts, "top_k": args.top_k,
            "dropout": 0.05, "seed": 0}
     model = tsweep.build_model(args.arch, cfg, args.steps).to(device)
     model.grad_checkpoint = args.grad_checkpoint

@@ -42,6 +42,16 @@ def load_model(path: str | None = None, device: str = "cuda",
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
         )
+    elif arch == "field2d-attn-moe":
+        from nca_lm.model_2d_attn_moe import NCA2DAttnMoE_LM
+        model = NCA2DAttnMoE_LM(
+            vocab_size=ckpt["vocab_size"],
+            d_model=cfg["d_model"], hidden=cfg["hidden"],
+            grid_width=cfg.get("grid_width", 64),
+            n_steps=max(1, cfg["steps"]),
+            experts=cfg.get("experts", 8), top_k=cfg.get("top_k", 1),
+            dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
+        )
     elif arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         model = NCA3D_LM(
