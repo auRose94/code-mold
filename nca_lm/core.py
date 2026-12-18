@@ -121,6 +121,21 @@ def gather_dtype(states: torch.Tensor) -> torch.dtype:
     return states.dtype
 
 
+def zero_init_rule(model) -> None:
+    """Start the rule as the identity map: its last layer is zeroed.
+
+    A cell's state then does not move until the rule has learnt to move it.
+    An untrained field grows ~1.47x per step; over a 128-step band that is
+    10^21, the backward pass overflows the gradient norm, and the weights
+    are NaN before the first epoch ends. Starting at the fixed point makes
+    every depth safe to anchor from step 0.
+    """
+    w1, b1, w2, b2 = model.rule_params()
+    with torch.no_grad():
+        w2.zero_()
+        b2.zero_()
+
+
 def _plain_steps(step, states: torch.Tensor, n: int, dropout) -> torch.Tensor:
     for _ in range(n):
         states = step(states, dropout)

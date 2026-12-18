@@ -276,6 +276,35 @@ class TestXavierInit:
         assert loss.item() < 2.5 * math.log(256), loss.item()
 
 
+class TestZeroInitRule:
+    """core.zero_init_rule: the untrained rule is the identity map."""
+
+    @pytest.mark.parametrize("arch", ["field2d", "field2d-attn", "field3d-attn",
+                                      "field4d-attn"])
+    def test_every_depth_gives_the_embedding_readout(self, arch):
+        import tsweep
+        torch.manual_seed(0)
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        m = tsweep.build_model(arch, cfg, 8)
+        core.zero_init_rule(m)
+        x = torch.randint(0, 32, (2, 16))
+        with torch.no_grad():
+            deep = m(x, steps=128)
+        for steps in (1, 8, 32):
+            assert torch.equal(m(x, steps=steps), deep)
+
+    def test_the_rule_can_leave_the_fixed_point(self):
+        # With w2 at zero only w2 has a gradient; one step breaks the symmetry.
+        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
+                         n_steps=8)
+        core.zero_init_rule(m)
+        m(torch.randint(0, 32, (2, 16))).square().mean().backward()
+        assert m.w2.grad.abs().sum() > 0 and m.w1.grad.abs().sum() == 0
+
+
 class TestSettleCheckpointed:
     """core.settle_checkpointed: segments trade kept states for recomputation."""
 
