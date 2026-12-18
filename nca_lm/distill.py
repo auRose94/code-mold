@@ -13,8 +13,9 @@ The student never sees what named the tier. The length instruction reaches
 the teacher as a system message and is dropped from the student's document,
 so at generation time only the field's depth says how much to answer. The
 teacher's own effort dial (off, low, high) follows the tier up to a
-paragraph; past that the length is asked for in words, because a higher
-effort spends the whole budget on thinking.
+paragraph; the two longest tiers ask for their length in words at effort
+low, because past that a higher effort spends more on thinking than on
+answering, and runs past the budget.
 
     python3 -m nca_lm.distill questions --out data/distill/questions.jsonl \\
         --journal data/distill/questions.journal.jsonl
@@ -74,19 +75,20 @@ TIERS = (
          min_sentences=2, max_sentences=3),
     Tier(32, "paragraph",
          "Give a complete answer in one paragraph of about 80 to 150 words.",
-         50, 220, 500, thinking=True, effort="high"),
-    # The two longest tiers ask for their length in words, at the effort
-    # that leaves room to answer. At xhigh and max the teacher thought
-    # past every budget that left room (1,100 and 2,200 tokens, all spent
-    # before the first word), and the answers came back empty or cut.
+         50, 220, 800, thinking=True, effort="high"),
+    # The two longest tiers ask for their length in words, at effort low: on
+    # the pilot it was the more reliable setting as well as the cheaper one.
+    # At xhigh and max the teacher thought past every budget that left room
+    # to answer (1,100 and 2,200 tokens, all spent before the first word); at
+    # high it finished 11 of 24 answers inside the budget; at low, 24 of 24.
     Tier(64, "thorough",
          "Give a thorough answer of three to five paragraphs, about 300 to "
          "400 words, with at least one concrete example.",
-         230, 460, 2000, thinking=True, effort="high"),
+         230, 460, 2000, thinking=True, effort="low"),
     Tier(128, "complete",
          "Give the most complete answer you can, about 600 to 800 words: "
          "the main points, examples, common misconceptions and caveats.",
-         500, 1100, 3500, thinking=True, effort="high"),
+         500, 1100, 4000, thinking=True, effort="low"),
 )
 
 _REFUSAL = re.compile(

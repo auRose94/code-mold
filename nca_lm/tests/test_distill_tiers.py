@@ -45,6 +45,9 @@ def test_the_tiers_form_a_ladder():
     assert distill.TIERS[0].thinking is False and distill.TIERS[0].effort is None
     # xhigh and max spent the whole budget on thinking; no tier asks for them
     assert all(t.effort in (None, "low", "high") for t in distill.TIERS)
+    # the long tiers say their length in words, at the effort that finishes
+    assert [t.effort for t in distill.TIERS[3:]] == ["low", "low"]
+    assert "words" in distill.TIERS[3].instruction and "words" in distill.TIERS[4].instruction
 
 
 def _answer(sentences: int) -> str:
