@@ -21,6 +21,8 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
+from . import core
+
 
 def build_causal_percept_2d(states: torch.Tensor, width: int) -> torch.Tensor:
     """Wrapped-grid causal perception. ``states: (B, L, D) -> (B, L, 5D)``.
@@ -31,6 +33,7 @@ def build_causal_percept_2d(states: torch.Tensor, width: int) -> torch.Tensor:
     """
     if width <= 0:
         raise ValueError(f"width must be >= 1, got {width}")
+    states = states.to(core.gather_dtype(states))
     B, L, D = states.shape
     P = width + 1  # zero pad so negative flat offsets always land somewhere
     padded = F.pad(states, (0, 0, P, 0))  # (B, L + P, D)

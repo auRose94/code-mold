@@ -108,6 +108,62 @@ def settle(states: torch.Tensor, radius: int, params: RuleParams,
     return states
 
 
+def gather_dtype(states: torch.Tensor) -> torch.dtype:
+    """Precision to gather a neighbourhood in.
+
+    Under autocast the rule's first matmul reads the perception in low
+    precision anyway; gathering in it halves the transient memory of a
+    wide neighbourhood. (42 slots at D=2048 are about 2.5 GB in fp32,
+    which is what kept a billion-tier 4D+hop off a 16 GB card.)
+    """
+    if torch.is_autocast_enabled(states.device.type):
+        return torch.get_autocast_dtype(states.device.type)
+    return states.dtype
+
+
+def zero_init_rule(model) -> None:
+    """Start the rule as the identity map: its last layer is zeroed.
+
+    A cell's state then does not move until the rule has learnt to move it.
+    An untrained field grows ~1.47x per step; over a 128-step band that is
+    10^21, the backward pass overflows the gradient norm, and the weights
+    are NaN before the first epoch ends. Starting at the fixed point makes
+    every depth safe to anchor from step 0.
+    """
+    w1, b1, w2, b2 = model.rule_params()
+    with torch.no_grad():
+        w2.zero_()
+        b2.zero_()
+
+
+def _plain_steps(step, states: torch.Tensor, n: int, dropout) -> torch.Tensor:
+    for _ in range(n):
+        states = step(states, dropout)
+    return states
+
+
+def settle_checkpointed(step, states: torch.Tensor, steps: int, dropout,
+                        segment: int) -> torch.Tensor:
+    """Evolve ``step(states)`` for ``steps`` timesteps under backprop.
+
+    ``segment`` 0 runs plain: backpropagation keeps every step's activations.
+    ``segment`` k >= 1 recomputes them instead. Autograd then keeps one state
+    per segment (the field entering it) and, during backward, one segment's
+    activations. k=1 is a checkpoint per step; for a deep band the kept
+    states then grow with the depth (T x B x L x D floats). k=4 keeps a
+    quarter of them for the same recomputation. The maths is unchanged.
+    """
+    if segment <= 0:
+        return _plain_steps(step, states, steps, dropout)
+    done = 0
+    while done < steps:
+        n = min(segment, steps - done)
+        states = torch.utils.checkpoint.checkpoint(
+            _plain_steps, step, states, n, dropout, use_reentrant=False)
+        done += n
+    return states
+
+
 def readout(states: torch.Tensor, w_out: torch.Tensor,
             b_out: torch.Tensor) -> torch.Tensor:
     """Map settled cell states to next-token logits. ``(B, L, D) -> (B, L, V)``"""

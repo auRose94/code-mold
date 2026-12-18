@@ -1,5 +1,6 @@
 """Tests for the attention-hop field and the 3D wrapped-grid field."""
 
+import pytest
 import torch
 
 from nca_lm import core, core_attn, core_3d
@@ -253,3 +254,145 @@ class TestXavierInit:
         loss = torch.nn.functional.cross_entropy(
             m(idx).reshape(-1, 8192), idx.reshape(-1))
         assert loss.item() < 2.5 * math.log(8192), loss.item()
+
+    @pytest.mark.parametrize("arch", ["field2d-attn", "field3d-attn", "field4d-attn"])
+    def test_every_hop_field_starts_at_the_same_scale(self, arch):
+        """A matched comparison needs one init: Xavier for rule and readout."""
+        import math
+        import tsweep
+        cfg = {"vocab": 256, "d_model": 32, "hidden": 64, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        m = tsweep.build_model(arch, cfg, 8)
+        for w in (m.w1, m.w2, m.w_out):
+            fan_in, fan_out = w.shape[1], w.shape[0]
+            assert w.std().item() == pytest.approx(
+                (2.0 / (fan_in + fan_out)) ** 0.5, rel=0.2)
+        x = torch.arange(64)[None, :] % 256
+        with torch.no_grad():
+            logits = m(x)
+        # Eight steps at a sane scale do not blow the loss away from ln(V).
+        loss = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, 256), x.reshape(-1))
+        assert loss.item() < 2.5 * math.log(256), loss.item()
+
+
+class TestZeroInitRule:
+    """core.zero_init_rule: the untrained rule is the identity map."""
+
+    @pytest.mark.parametrize("arch", ["field2d", "field2d-attn", "field3d-attn",
+                                      "field4d-attn"])
+    def test_every_depth_gives_the_embedding_readout(self, arch):
+        import tsweep
+        torch.manual_seed(0)
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        m = tsweep.build_model(arch, cfg, 8)
+        core.zero_init_rule(m)
+        x = torch.randint(0, 32, (2, 16))
+        with torch.no_grad():
+            deep = m(x, steps=128)
+        for steps in (1, 8, 32):
+            assert torch.equal(m(x, steps=steps), deep)
+
+    def test_the_rule_can_leave_the_fixed_point(self):
+        # With w2 at zero only w2 has a gradient; one step breaks the symmetry.
+        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
+                         n_steps=8)
+        core.zero_init_rule(m)
+        m(torch.randint(0, 32, (2, 16))).square().mean().backward()
+        assert m.w2.grad.abs().sum() > 0 and m.w1.grad.abs().sum() == 0
+
+
+class TestSettleCheckpointed:
+    """core.settle_checkpointed: segments trade kept states for recomputation."""
+
+    @pytest.mark.parametrize("segment", [1, 2, 3, 7, 20])
+    def test_segments_do_not_change_the_maths(self, segment):
+        x = torch.randn(2, 3, requires_grad=True)
+        step = lambda s, dropout: s * 0.9 + 1.0
+        plain = core.settle_checkpointed(step, x, 7, None, 0)
+        got = core.settle_checkpointed(step, x, 7, None, segment)
+        assert torch.allclose(got, plain)
+        expected = torch.autograd.grad(plain.sum(), x, retain_graph=True)[0]
+        assert torch.allclose(torch.autograd.grad(got.sum(), x)[0], expected)
+
+
+class TestGradCheckpoint:
+    """Checkpointing trades compute for memory; it must not change the maths."""
+
+    @pytest.mark.parametrize("arch", ["field2d-attn", "field3d-attn", "field4d-attn"])
+    @pytest.mark.parametrize("segment", [1, 3])
+    def test_same_logits_and_gradients_as_the_plain_forward(self, arch, segment):
+        import tsweep
+        torch.manual_seed(0)
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        x = torch.randint(0, 32, (2, 16))
+        model = tsweep.build_model(arch, cfg, 3)
+        model.train()
+
+        model.grad_checkpoint = False
+        plain = model(x)
+        plain.square().sum().backward()
+        expected = {n: (None if p.grad is None else p.grad.clone())
+                    for n, p in model.named_parameters()}
+
+        model.zero_grad()
+        model.grad_checkpoint = True
+        model.ckpt_segment = segment
+        recompute = model(x)
+        recompute.square().sum().backward()
+        assert torch.allclose(plain, recompute, atol=1e-5)
+        for n, p in model.named_parameters():
+            # err_vec only enters through the error signal: ungraded either way.
+            if expected[n] is None:
+                assert p.grad is None, n
+            else:
+                assert torch.allclose(expected[n], p.grad, atol=1e-5), n
+
+    def _counting_model(self, n_steps=8):
+        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
+                         n_steps=n_steps, grad_checkpoint=True)
+        calls = []
+        step = m._step
+        m._step = lambda states, dropout: (calls.append(1), step(states, dropout))[1]
+        return m, calls
+
+    def test_ignored_outside_training(self):
+        """Evaluation and generation must not pay for recomputation."""
+        m, calls = self._counting_model()
+        m.eval()
+        with torch.no_grad():
+            m(torch.randint(0, 32, (1, 16)))
+        # Each step ran exactly once: nothing is recomputed at evaluation.
+        assert len(calls) == m.n_steps
+
+        calls.clear()
+        m.train()
+        m(torch.randint(0, 32, (1, 16))).square().sum().backward()
+        # In training every step runs once more, for its backward pass.
+        assert len(calls) == 2 * m.n_steps
+
+    def test_segments_cover_every_step_once(self, monkeypatch):
+        """Eight steps in segments of 3: three segments (3, 3, 2), each run
+        once forward and once again in backward."""
+        import torch.utils.checkpoint
+        segments = []
+        real = torch.utils.checkpoint.checkpoint
+
+        def spy(function, step, states, n, dropout, use_reentrant):
+            segments.append(n)
+            return real(function, step, states, n, dropout,
+                        use_reentrant=use_reentrant)
+
+        monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", spy)
+        m, calls = self._counting_model(n_steps=8)
+        m.ckpt_segment = 3
+        m.train()
+        m(torch.randint(0, 32, (1, 16))).square().sum().backward()
+        assert segments == [3, 3, 2]
+        assert len(calls) == 2 * 8

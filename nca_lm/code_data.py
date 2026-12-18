@@ -15,6 +15,7 @@ import glob
 import json
 import os
 import random
+import warnings
 import sysconfig
 
 MAX_FILE_LINES = 3000
@@ -88,7 +89,12 @@ def extract_task_pairs(source: str) -> list[tuple[str, str]]:
     no usable docstring, dunder names, or extreme lengths are skipped.
     """
     try:
-        tree = ast.parse(source)
+        # Old code is full of invalid escape sequences ("\d" in a non-raw
+        # docstring). They still parse today, so keep the file and drop the
+        # one-warning-per-literal noise.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
     except SyntaxError:
         return []
     lines = source.splitlines()

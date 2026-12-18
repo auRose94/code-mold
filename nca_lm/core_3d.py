@@ -16,6 +16,8 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
+from . import core
+
 # Causal offsets (dx, dy, dz), fixed order: same-plane row, then plane slab.
 OFFSETS_3D = (
     (-1, 0, 0), (-1, -1, 0), (0, -1, 0), (1, -1, 0),        # in-plane row
@@ -33,6 +35,7 @@ def build_causal_percept_3d(states: torch.Tensor, width: int,
     """
     if width <= 0 or height <= 0:
         raise ValueError(f"width/height must be >= 1, got {width}/{height}")
+    states = states.to(core.gather_dtype(states))
     B, L, D = states.shape
     plane = width * height
     pad = plane + width + 1  # covers the largest negative offset

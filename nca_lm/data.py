@@ -89,18 +89,25 @@ def download_corpus(path: str | None = None, force: bool = False) -> str:
 
 def train_tokenizer(text: str, vocab_size: int = 4096,
                     path: str | None = None) -> Tokenizer:
-    """Train a byte-level BPE tokenizer on the corpus."""
+    """Train a byte-level BPE tokenizer on the corpus.
+
+    Every byte is in the alphabet from the start: without this the trainer
+    keeps only the bytes the sample happens to contain, and anything else
+    (rare symbols, emoji) silently decodes through <|unk|>.
+    """
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.ByteLevel()
     tok.decoder = decoders.ByteLevel()  # turn 'Ġ' back into spaces on decode
     trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size, min_frequency=2,
+        vocab_size=max(vocab_size, 259), min_frequency=2,
         special_tokens=["<|unk|>", "<|bos|>", "<|eos|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         show_progress=False,
     )
     tok.train_from_iterator([text], trainer=trainer)
     if path:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
         tok.save(path)
     return tok
 

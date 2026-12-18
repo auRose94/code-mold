@@ -60,6 +60,19 @@ class TestExtractTaskPairs:
     def test_syntax_error_returns_empty_not_crash(self):
         assert code_data.extract_task_pairs("def broken(:\n    pass\n") == []
 
+    def test_old_escape_sequences_parse_quietly(self):
+        # "\d" in a non-raw string still parses; the file is kept and the
+        # compiler's warning is not passed on (one line per literal otherwise).
+        import warnings
+        src = ('def digits(s):\n    """Find the digits."""\n'
+               '    import re\n    return re.findall("\\d+", s)\n'
+               '    \n    \n')
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pairs = code_data.extract_task_pairs(src)
+        assert [t for t, _ in pairs] == ["Find the digits"]
+        assert [w for w in caught if issubclass(w.category, SyntaxWarning)] == []
+
     def test_summary_strips_details(self):
         pairs = code_data.extract_task_pairs(SRC)
         task = next(t for t, _ in pairs if "twice" in t)

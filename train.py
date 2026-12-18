@@ -7,6 +7,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import glob
 import math
 import os
@@ -16,6 +17,7 @@ import time
 import torch
 import torch.nn.functional as F
 
+from nca_lm import core
 from nca_lm.data import (DATA_DIR, SlidingWindowDataset, download_corpus,
                          train_tokenizer)
 from nca_lm.model import NCA_LM
@@ -35,18 +37,169 @@ def atomic_save(obj, path: str) -> None:
     os.replace(tmp, path)
 
 
-def checkpoint_path_for(arch: str) -> str:
-    """Per-arch rolling checkpoint path — parallel runs must not share."""
-    return os.path.join(DATA_DIR, f"checkpoint-{arch}.pt")
+def checkpoint_path_for(arch: str, base: str | None = None) -> str:
+    """Per-arch rolling checkpoint path — parallel runs must not share.
+
+    ``base`` moves it, and the marker, out of ``data/``: a trial run of the
+    trainer (a test, a probe) must not overwrite a paused run's resume point.
+    """
+    return os.path.join(base or DATA_DIR, f"checkpoint-{arch}.pt")
 
 
-def marker_path_for(arch: str) -> str:
-    return os.path.join(DATA_DIR, f"TRAINING_COMPLETE-{arch}")
+def marker_path_for(arch: str, base: str | None = None) -> str:
+    return os.path.join(base or DATA_DIR, f"TRAINING_COMPLETE-{arch}")
 
 
-def get_device() -> torch.device:
+# Arches whose forward accepts a ``steps`` override (multi-band capable).
+DEPTH_CAPABLE = ("field2d", "field2d-attn", "field3d-attn", "field4d-attn")
+
+# A held-out position loss above this (nats) is a cell running away, not a
+# hard token: settled fields fail at depth on a few of them, at 1e6 and up.
+RUNAWAY_NATS = 50.0
+
+
+def parse_depths(spec: str | None) -> list:
+    """'8,16,32' -> [8, 16, 32]; None -> [None], the model's own depth."""
+    return [int(d) for d in spec.split(",")] if spec else [None]
+
+
+def band_weights(depths: list, mode: str) -> list:
+    """Sampling probabilities over the bands.
+
+    ``uniform``: every band equally likely. ``inv``: proportional to
+    1/depth, so every band costs the same expected compute and the total
+    grows with the number of bands, not with the deepest one (five octaves
+    8..128 cost 2.6x a single band, not 31x).
+    """
+    if mode == "uniform":
+        w = [1.0] * len(depths)
+    elif mode == "inv":
+        w = [1.0 / d for d in depths]
+    else:
+        raise ValueError(f"unknown band sampling {mode!r}")
+    total = sum(w)
+    return [x / total for x in w]
+
+
+def band_ppl_str(depths: list, losses: list) -> str:
+    """``'T8:50.1  T16:49.5'``: one perplexity per band, in band order."""
+    return "  ".join(
+        f"T{d if d is not None else '*'}:{math.exp(min(v, 20)):.1f}"
+        for d, v in zip(depths, losses))
+
+
+def model_score(results: list) -> float:
+    """What early stopping and checkpoint selection minimise.
+
+    The capped mean loss, averaged over bands. The raw mean of a deep
+    band is its runaways — a handful of positions at 1e6 nats outvote
+    every ordinary one — so minimising it picks the epoch where the tail
+    happened to be smallest and stops while the model is still improving.
+    """
+    return sum(r["capped"] for r in results) / len(results)
+
+
+def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0,
+               tail: float = 0.0) -> torch.Tensor:
+    """Mean next-token loss; with ``clamp`` (nats) no position counts for more.
+
+    A settled field fails at depth on a few hundredths of a percent of
+    positions, and their losses run to 1e10. Unclamped, those few positions
+    are the whole gradient of a deep band. Clamped with ``tail`` 0 they get
+    no gradient at all, which keeps training stable but never heals them,
+    and makes deep anchors self-delaying for a field that is still explosive
+    there: they stay silent until the shallow bands have settled it. With
+    ``tail`` > 0 a position beyond the clamp keeps a gradient shrunk to that
+    fraction (``clamp + tail * (nll - clamp)``): bounded influence, so the
+    runaway cells are still pulled back.
+    """
+    nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                          reduction="none")
+    if clamp <= 0:
+        return nll.mean()
+    return torch.where(nll > clamp, clamp + tail * (nll - clamp), nll).mean()
+
+
+def band_step(model, x, y, depths: list, weights, rng: "random.Random",
+              bf16: bool = False, clamp: float = 0.0, tail: float = 0.0) -> float:
+    """One optimizer step's forward and backward. Returns the loss value.
+
+    Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
+    ``depths == [None]`` trains at the model's own depth. With ``weights``
+    None, every band is anchored every step and each band's graph is freed
+    as soon as it has backpropagated (peak memory: one band, not all of
+    them). With weights, one band is drawn per step, so the expected cost
+    is sum_i p_i * T_i rather than sum_i T_i. ``clamp`` caps what one
+    position may contribute to a band's loss and ``tail`` is the gradient
+    a capped position keeps (see ``token_loss``).
+    """
+    ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
+           if bf16 else contextlib.nullcontext())
+    if depths == [None]:
+        with ctx:
+            loss = token_loss(model(x), y, clamp, tail)
+        loss.backward()
+        return loss.item()
+    chosen = ([depths[rng.choices(range(len(depths)), weights)[0]]]
+              if weights else depths)
+    total = 0.0
+    for d in chosen:
+        with ctx:
+            part = token_loss(model(x, steps=d), y, clamp, tail) / len(chosen)
+        part.backward()
+        total += part.item()
+    return total
+
+
+def _squared_norm_f64(g: torch.Tensor, chunk: int = 1 << 20) -> float:
+    """Sum of squares in float64, chunk by chunk (no copy of the whole tensor)."""
+    flat = g.reshape(-1)
+    return sum(flat[i:i + chunk].double().pow(2).sum().item()
+               for i in range(0, flat.numel(), chunk))
+
+
+def clip_grad_norm_safe(parameters, max_norm: float) -> tuple[float, bool]:
+    """Clip gradients to ``max_norm``; returns ``(norm, finite)``.
+
+    ``torch.nn.utils.clip_grad_norm_`` squares gradients in fp32. A deep
+    band's can reach 1e21: the squared norm overflows to inf, the clip
+    coefficient is 0, and the step is silently reduced to nothing. Here
+    each parameter's norm is combined in float64, and one that overflows
+    fp32 is measured in float64 chunk by chunk. A gradient that is itself
+    non-finite is reported, never clipped: the caller skips the step.
+    """
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return 0.0, True
+    squares = 0.0
+    for g in grads:
+        norm = g.norm().item()
+        if not math.isfinite(norm):
+            if not bool(torch.isfinite(g).all()):
+                return float("inf"), False
+            norm = math.sqrt(_squared_norm_f64(g))
+        squares += norm * norm
+    total = math.sqrt(squares)
+    if total > max_norm:
+        scale = max_norm / (total + 1e-6)
+        for g in grads:
+            g.mul_(scale)
+    return total, True
+
+
+def get_device(requested: str = "auto") -> torch.device:
+    """``auto`` takes CUDA where it is there and the CPU otherwise; ``cuda``
+    refuses to run without it. A card that falls off the bus leaves CUDA
+    unavailable to every process on the machine, and a long run that
+    quietly carried on on the CPU would look alive for days.
+    """
+    if requested == "cpu":
+        return torch.device("cpu")
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if requested == "cuda":
+        raise SystemExit("CUDA was asked for (--device cuda) and is not available;"
+                         " not falling back to the CPU")
     return torch.device("cpu")
 
 
@@ -55,7 +208,7 @@ def count_params(m: NCA_LM) -> int:
 
 
 def train(args):
-    device = get_device()
+    device = get_device(args.device)
     torch.manual_seed(args.seed)
 
     print(f"device: {device}")
@@ -71,14 +224,25 @@ def train(args):
         if not shard_paths:
             raise SystemExit(f"no shards in {args.shards_dir}")
         full_ds = ShardDataset(shard_paths, seq_len=args.seq_len)
-        # Hold out the tail ~5% of windows as validation.
-        n_val = max(1, int(full_ds.total * 0.05))
-        split = full_ds.total - n_val
-        train_ds = torch.utils.data.Subset(full_ds, range(0, split))
-        val_ds = torch.utils.data.Subset(full_ds, range(split, full_ds.total))
-        ds, vds = train_ds, val_ds
-        print(f"shards: {len(shard_paths)} files, {full_ds.total:,} windows "
-              f"({len(val_ds):,} val)")
+        if getattr(args, "val_shards_dir", None):
+            # A garden with a package-level holdout: validation is its own
+            # shard directory, never the tail of the training stream.
+            val_paths = sorted(glob.glob(os.path.join(args.val_shards_dir,
+                                                      "shard_*.npy")))
+            if not val_paths:
+                raise SystemExit(f"no shards in {args.val_shards_dir}")
+            ds, vds = full_ds, ShardDataset(val_paths, seq_len=args.seq_len)
+            print(f"shards: {len(shard_paths)} train files ({len(ds):,} windows), "
+                  f"{len(val_paths)} holdout files ({len(vds):,} val windows)")
+        else:
+            # Hold out the tail ~5% of windows as validation.
+            n_val = max(1, int(full_ds.total * 0.05))
+            split = full_ds.total - n_val
+            train_ds = torch.utils.data.Subset(full_ds, range(0, split))
+            val_ds = torch.utils.data.Subset(full_ds, range(split, full_ds.total))
+            ds, vds = train_ds, val_ds
+            print(f"shards: {len(shard_paths)} files, {full_ds.total:,} windows "
+                  f"({len(val_ds):,} val)")
     elif args.only_distilled:
         # SFT mode: train only on distilled pairs, packed into one stream.
         import json as _json
@@ -114,7 +278,9 @@ def train(args):
         text = download_corpus()
         print(f"corpus: {len(text):,} chars")
 
-    tok_path = os.path.join(DATA_DIR, f"bpe-{args.vocab}.json")
+    # A garden ships its own tokenizer; never retrain one on other text.
+    tok_path = (getattr(args, "tokenizer", None)
+                or os.path.join(DATA_DIR, f"bpe-{args.vocab}.json"))
     if os.path.exists(tok_path):
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(tok_path)
@@ -156,32 +322,72 @@ def train(args):
     )
     print(f"train windows: {len(ds):,}  val windows: {len(vds):,}  batch: {args.batch}")
 
-    # Settling depths to anchor simultaneously (multi-band training).
-    depth_list = ([int(d) for d in args.multi_depth.split(",")]
-                  if args.multi_depth else [None])
-    if args.multi_depth and args.arch != "field2d":
-        print("warning: multi-depth anchoring currently only supports "
-              "arch=field2d; using single depth")
+    # Settling depths to anchor (multi-band training).
+    depth_list = parse_depths(args.multi_depth)
+    if len(depth_list) > 1 and args.arch not in DEPTH_CAPABLE:
+        print(f"warning: multi-depth anchoring needs a depth-capable arch "
+              f"{DEPTH_CAPABLE}; arch={args.arch} trains at a single depth")
         depth_list = [None]
+    band_probs = None
+    band_rng = random.Random(args.seed)
     if len(depth_list) > 1:
-        print(f"multi-band training: anchoring at settling depths "
-              f"{depth_list} every batch")
+        sampling = getattr(args, "band_sampling", "all")
+        if sampling != "all":
+            band_probs = band_weights(depth_list, sampling)
+        print("multi-band training: depths "
+              f"{depth_list}, "
+              + (f"one band per step with probabilities "
+                 f"{[round(p, 3) for p in band_probs]}" if band_probs
+                 else "every band every step"))
 
     @torch.no_grad()
-    def evaluate(steps=None) -> float:
+    def evaluate(steps=None, max_batches=None, loader=None) -> dict:
+        """Held-out statistics at one depth.
+
+        ``loss`` is the mean. ``capped`` is the mean with no position
+        counting for more than ``RUNAWAY`` nats, and ``runaway`` is the
+        share of positions beyond it: a settled field fails at depth on a
+        few hundredths of a percent of positions whose losses reach 1e10,
+        and the mean alone reports nothing else. ``max_batches`` stops
+        after that many batches of ``loader`` (the cheap learning-curve
+        points); the epoch-end score uses all of ``vdl``.
+        """
         model.eval()
-        total, n = 0.0, 0
-        for x, y in vdl:
+        total, capped, hot, n = 0.0, 0.0, 0, 0
+        for i, (x, y) in enumerate(vdl if loader is None else loader):
+            if max_batches is not None and i >= max_batches:
+                break
             x, y = x.to(device), y.to(device)
-            kw = {"steps": steps} if (steps is not None
-                                      and args.arch == "field2d") else {}
+            kw = {"steps": steps} if steps is not None else {}
             logits = model(x, **kw)
-            loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-            total += loss.item() * len(x)
-            n += len(x)
+            nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                  y.reshape(-1), reduction="none")
+            total += nll.sum().item()
+            capped += nll.clamp(max=RUNAWAY_NATS).sum().item()
+            hot += int((nll > RUNAWAY_NATS).sum())
+            n += nll.numel()
         model.train()
-        return total / max(n, 1)
+        n = max(n, 1)
+        return {"loss": total / n, "capped": capped / n, "runaway": hot / n}
+
+    def report(label: str, results: list, suffix: str = "") -> None:
+        """The mean per band, then (for bands) the capped mean and the share
+        of positions that ran away at each band."""
+        print(f"{label}val {band_ppl_str(depth_list, [r['loss'] for r in results])}"
+              f"{suffix}", flush=True)
+        if len(depth_list) > 1:
+            runaway = "  ".join(f"{r['runaway']:.3%}" for r in results)
+            print(f"{' ' * len(label)}capped val "
+                  f"{band_ppl_str(depth_list, [r['capped'] for r in results])}"
+                  f"  runaway {runaway}", flush=True)
+
+    def head_loader():
+        """The same random subset of the holdout every time: a head of the
+        shard file is just whichever package was harvested first."""
+        g = torch.Generator().manual_seed(args.seed + 1)
+        return torch.utils.data.DataLoader(
+            vds, batch_size=args.batch, shuffle=True, drop_last=False,
+            num_workers=0, generator=g)
 
     # --- model ---
     if args.arch == "attn":
@@ -199,6 +405,7 @@ def train(args):
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
+            grad_checkpoint=args.grad_checkpoint,
         )
     elif args.arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
@@ -215,6 +422,16 @@ def train(args):
             vocab_size=tok.get_vocab_size(),
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, grid_height=args.grid_height,
+            n_steps=max(1, args.steps), dropout=args.dropout,
+            seed=args.seed, grad_checkpoint=args.grad_checkpoint,
+        )
+    elif args.arch == "field4d-attn":
+        from nca_lm.model_4d_attn import NCA4DAttn_LM
+        model = NCA4DAttn_LM(
+            vocab_size=tok.get_vocab_size(),
+            d_model=args.d_model, hidden=args.hidden,
+            grid_width=args.grid_width, grid_height=args.grid_height,
+            grid_depth=args.grid_depth, grid_layers=args.grid_layers,
             n_steps=max(1, args.steps), dropout=args.dropout,
             seed=args.seed, grad_checkpoint=args.grad_checkpoint,
         )
@@ -244,6 +461,12 @@ def train(args):
             seed=args.seed,
         )
     model.to(device)
+    if hasattr(model, "ckpt_segment"):
+        model.ckpt_segment = args.ckpt_segment
+    if args.zero_init_rule:
+        # Before any --init-from / --resume load, which bring their own weights.
+        core.zero_init_rule(model)
+        print("rule init: identity (last layer zero)")
     arch_desc = {
         "attn": f"arch=attn loops={args.steps} heads=4",
         "field2d-attn": (f"arch=field2d-attn grid_width={args.grid_width} "
@@ -259,13 +482,18 @@ def train(args):
         "field4d": (f"arch=field4d grid={args.grid_width}x{args.grid_height}x"
                     f"{args.grid_depth}x{args.grid_layers} steps={args.steps} "
                     f"(reach ~{args.steps * args.grid_width * args.grid_height * args.grid_depth} tokens)"),
+        "field4d-attn": (f"arch=field4d-attn grid={args.grid_width}x"
+                         f"{args.grid_height}x{args.grid_depth}x{args.grid_layers} "
+                         f"steps={args.steps} +attention-hop"),
     }.get(args.arch, f"arch=field radius={args.radius} steps={args.steps}")
     print(f"model params: {count_params(model):,}")
     print(f"architecture: d_model={args.d_model} hidden={args.hidden} {arch_desc}")
 
     # --- resume/fresh handling (before anything expensive) ---
-    ckpt_path = checkpoint_path_for(args.arch)
-    marker_path = marker_path_for(args.arch)
+    if args.ckpt_dir:
+        os.makedirs(args.ckpt_dir, exist_ok=True)
+    ckpt_path = checkpoint_path_for(args.arch, args.ckpt_dir)
+    marker_path = marker_path_for(args.arch, args.ckpt_dir)
     if args.fresh:
         for p in (ckpt_path, marker_path):
             if os.path.exists(p):
@@ -292,6 +520,7 @@ def train(args):
     # --- resume: continue from the crash-safe checkpoint if present ---
     start_epoch, steps_into_epoch = 0, 0
     step, best_val, patience_count = 0, float("inf"), 0
+    skipped_steps = 0
     best_state = None
     if args.resume and os.path.exists(ckpt_path):
         ck = torch.load(ckpt_path, map_location=device,
@@ -331,37 +560,36 @@ def train(args):
             print(f"  skipped {steps_into_epoch} batches (resume)",
                   flush=True)
         total_loss = 0.0
+        counted_steps = 0
         epoch_batches = 0
         for x, y in dl_iter:
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            with torch.autocast("cuda", dtype=torch.bfloat16,
-                                enabled=bf16_enabled):
-                if len(depth_list) == 1 and depth_list[0] is None:
-                    logits = model(x)                       # (B, L, V)
-                    loss = F.cross_entropy(
-                        logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-                else:
-                    # Multi-band: anchor the same weights at every settling
-                    # depth — the field must stay coherent across the band.
-                    loss = 0.0
-                    for d in depth_list:
-                        logits = model(x, steps=d)
-                        loss = loss + F.cross_entropy(
-                            logits.reshape(-1, logits.size(-1)),
-                            y.reshape(-1))
-                    loss = loss / len(depth_list)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            # Single band, every band each step, or one sampled band — the
+            # same weights must stay coherent wherever they are anchored.
+            loss = band_step(model, x, y, depth_list, band_probs, band_rng,
+                             bf16=bf16_enabled, clamp=args.band_loss_clamp,
+                             tail=args.band_loss_tail)
+            grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
+            if finite:
+                opt.step()
+            else:
+                # One poisoned update costs the run; a skipped step costs nothing.
+                skipped_steps += 1
+                print(f"  step {step}: non-finite gradient (norm {grad_norm}), "
+                      f"step skipped ({skipped_steps} so far)", flush=True)
             sched.step()
-            total_loss += loss.item()
+            # A skipped step's loss is NaN by construction; it must not turn
+            # the epoch average into NaN.
+            if math.isfinite(loss):
+                total_loss += loss
+                counted_steps += 1
             step += 1
             epoch_batches += 1
             steps_into_epoch += 1
             if step % 50 == 0:
-                ppl = math.exp(min(loss.item(), 20))
-                print(f"  step {step:>6}  loss {loss.item():.4f}  ppl {ppl:.1f}  "
+                ppl = math.exp(min(loss, 20))
+                print(f"  step {step:>6}  loss {loss:.4f}  ppl {ppl:.1f}  "
                       f"lr {sched.get_last_lr()[0]:.2e}  "
                       f"({time.time()-t0:.0f}s)", flush=True)
             if args.save_every and step % args.save_every == 0:
@@ -375,18 +603,30 @@ def train(args):
                     "patience_count": patience_count,
                     "torch_rng": torch.get_rng_state(),
                 }, ckpt_path)
+            if args.eval_every and step % args.eval_every == 0:
+                # Learning-curve point on a fixed random subset of the
+                # holdout, so single-pass runs can be compared mid-flight.
+                n_batches = (math.ceil(args.eval_windows / args.batch)
+                             if args.eval_windows else None)
+                mid = [evaluate(d, n_batches, head_loader() if n_batches else None)
+                       for d in depth_list]
+                report(f"  eval step {step:>6}  ", mid, f"  ({time.time()-t0:.0f}s)")
 
-        epoch_loss = total_loss / max(len(dl), 1)
+        epoch_loss = total_loss / max(counted_steps, 1)
         steps_into_epoch = 0
-        val_losses = [evaluate(d) for d in depth_list]
-        val_loss = sum(val_losses) / len(val_losses)
-        ppl_str = "  ".join(
-            f"T{d if d is not None else '*'}:{math.exp(min(v, 20)):.1f}"
-            for d, v in zip(depth_list, val_losses))
-        print(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f}  "
-              f"val {ppl_str}  ({time.time()-t0:.0f}s)", flush=True)
+        # A large model's whole holdout takes hours; a fixed head of it scores
+        # every epoch the same way, and the mid-flight points already use it.
+        epoch_batches = (math.ceil(args.epoch_eval_windows / args.batch)
+                         if args.epoch_eval_windows else None)
+        vals = [evaluate(d, epoch_batches, head_loader() if epoch_batches else None)
+                for d in depth_list]
+        val_loss = model_score(vals)
+        report(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f} ", vals,
+               f"  ({time.time()-t0:.0f}s)")
 
-        # Early stopping + best-checkpoint tracking (best_state on CPU).
+        # Early stopping + best-checkpoint tracking (best_state on CPU), on
+        # the capped score: a resumed run whose stored ``best_val`` is a raw
+        # mean simply records a new best on its first epoch.
         if val_loss < best_val - 1e-4:
             best_val = val_loss
             best_state = {k: v.detach().cpu().clone()
@@ -426,7 +666,8 @@ def train(args):
     tok.save(os.path.join(DATA_DIR, "final-tokenizer.json"))
     with open(marker_path, "w") as f:
         f.write(f"best val {best_val:.4f}\n")
-    print(f"saved model -> {out}  (best val loss {best_val:.4f})")
+    print(f"saved model -> {out}  (best val loss {best_val:.4f}, "
+          f"{skipped_steps} steps skipped for non-finite gradients)")
 
 
 if __name__ == "__main__":
@@ -435,7 +676,8 @@ if __name__ == "__main__":
     p.add_argument("--shards-dir", type=str, default=None,
                    help="token shard dir from data_pipeline (overrides corpus)")
     p.add_argument("--arch", choices=["field", "attn", "field2d", "field2d-attn",
-                                      "field3d", "field3d-attn", "field4d"],
+                                      "field3d", "field3d-attn", "field4d",
+                                      "field4d-attn"],
                    default="field")
     p.add_argument("--grid-width", type=int, default=64,
                    help="2D/3D/4D wrapped-grid width")
@@ -468,19 +710,59 @@ if __name__ == "__main__":
                    help="checkpoint path (default data/model.pt)")
     p.add_argument("--resume", action="store_true",
                    help="continue from data/checkpoint.pt if present")
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                   help="cuda refuses to run without it instead of falling back to "
+                        "the CPU")
     p.add_argument("--fresh", action="store_true",
                    help="delete checkpoint + completion marker at start")
+    p.add_argument("--ckpt-dir", default=None,
+                   help="where the rolling checkpoint and completion marker "
+                        "live (default: data/)")
+    p.add_argument("--epoch-eval-windows", type=int, default=0,
+                   help="score each epoch on this many holdout windows instead "
+                        "of all of them (0 = all)")
     p.add_argument("--save-every", type=int, default=500,
                    help="mid-epoch checkpoint interval in steps (0=off)")
+    p.add_argument("--eval-every", type=int, default=0,
+                   help="mid-epoch validation interval in steps (0=off)")
+    p.add_argument("--eval-windows", type=int, default=256,
+                   help="holdout windows per mid-epoch validation (0=all)")
     p.add_argument("--bf16", action="store_true",
                    help="bf16 autocast (NVIDIA tensor cores)")
     p.add_argument("--optim8bit", action="store_true",
                    help="bitsandbytes AdamW8bit (smaller optimizer states)")
     p.add_argument("--grad-checkpoint", action="store_true",
                    help="activation checkpointing (big models, small VRAM)")
+    p.add_argument("--ckpt-segment", type=int, default=1,
+                   help="with --grad-checkpoint: segments of this many settling "
+                        "steps are recomputed together, so fewer states are kept "
+                        "for a deep band")
+    p.add_argument("--zero-init-rule", action="store_true",
+                   help="start the rule as the identity map (last layer zero): "
+                        "an untrained field grows 1.47x per step, which overflows "
+                        "a 128-step band before the first epoch ends")
+    p.add_argument("--band-loss-clamp", type=float, default=0.0,
+                   help="cap on what one position may add to a band's loss, in "
+                        "nats (0=off). Deep bands otherwise consist of a few "
+                        "runaway positions whose losses reach 1e10.")
+    p.add_argument("--band-loss-tail", type=float, default=0.0,
+                   help="fraction of its gradient a capped position keeps "
+                        "(0=silent). Small values pull runaway cells back "
+                        "without letting them dominate the band.")
     p.add_argument("--multi-depth", type=str, default=None,
-                   help="comma-separated settling depths to anchor every "
-                        "batch, e.g. 8,16,32 (arch=field2d)")
+                   help="comma-separated settling depths to anchor, e.g. "
+                        "8,16,32 (depth-capable arches only)")
+    p.add_argument("--band-sampling", choices=["all", "uniform", "inv"],
+                   default="all",
+                   help="all: every band every step (cost = sum of depths). "
+                        "uniform: one random band per step. inv: one band per "
+                        "step with probability proportional to 1/depth, so "
+                        "cost grows with the number of bands, not the deepest")
+    p.add_argument("--val-shards-dir", type=str, default=None,
+                   help="separate validation shard dir (a garden's package-"
+                        "level holdout); default: the tail 5%% of --shards-dir")
+    p.add_argument("--tokenizer", type=str, default=None,
+                   help="tokenizer JSON (a garden's own); default: data/bpe-<vocab>.json")
     p.add_argument("--num-workers", type=int, default=2,
                    help="DataLoader workers; 0 avoids worker deadlocks "
                         "(mmap shard datasets barely need them)")

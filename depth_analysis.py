@@ -12,6 +12,9 @@ and what the bands are actually worth, with pure, tested metric functions:
   nll_by_context   NLL bucketed by rows of visible context. With row width W,
                    depth T reaches T rows back, so past T*W tokens the
                    shallow bands are context-starved and the deep band is not.
+  gate_stats       a deep band's runaways against a shallower band: what they
+                   cost there, and what reading out from the shallow band
+                   wherever the deep state has grown would recover.
 
 Usage (field2d checkpoints; the multi-band trainer is 2D-only). Defaults to
 CPU: the 2.2M models are faster to load than the iGPU is to wake.
@@ -34,6 +37,10 @@ from tsweep import load_val_slice
 
 CORPUS = "data/code_corpus-w4-sp.txt"
 ROW_EDGES = (0, 1, 2, 4, 8, 16, 32)  # rows of visible context, bucket bounds
+# A position loss above this (nats) is a cell running away, not a hard token.
+RUNAWAY_NATS = 50.0
+# What a non-finite position counts as in band comparisons (exp is finite).
+DIVERGED_NLL = 700.0
 
 
 def per_position_nll(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -75,6 +82,10 @@ def band_stats(nll: torch.Tensor) -> dict:
     """
     if nll.ndim != 2 or nll.shape[1] == 0:
         raise ValueError(f"need (K, N>0) per-position NLL, got {tuple(nll.shape)}")
+    # A diverged band has non-finite positions. They must not poison the
+    # oracle and the tie counts: there, that band is simply the worst.
+    nll = torch.nan_to_num(nll, nan=DIVERGED_NLL, posinf=DIVERGED_NLL,
+                           neginf=DIVERGED_NLL)
     mean = nll.mean(dim=1)
     ppl = mean.exp()
     best = nll.min(dim=0).values
@@ -91,6 +102,118 @@ def band_stats(nll: torch.Tensor) -> dict:
         "edge_mean_abs_nll_gap": gap.mean().item(),
         "edge_disagree_rate": (gap > 0.5).double().mean().item(),
     }
+
+
+def robust_stats(nll: torch.Tensor, cap: float = RUNAWAY_NATS) -> dict:
+    """One band per position, because its mean is only its failures.
+
+    ``ppl`` is the mean over the finite positions. ``capped_ppl`` counts no
+    position for more than ``cap`` nats, ``median_ppl`` ignores the tail
+    altogether, and ``runaway`` is the share of positions beyond the cap
+    (non-finite ones included). A settled field at depth keeps its median
+    and loses its mean: 3.7 -> 114,709 nats at T=96 with 0.31% runaways.
+    """
+    flat = nll.reshape(-1).float()
+    bad = ~torch.isfinite(flat)
+    safe = torch.where(bad, torch.full_like(flat, cap), flat)
+    finite = flat[~bad]
+    return {
+        "n": flat.numel(),
+        "ppl": _exp(finite.mean()) if finite.numel() else None,
+        "capped_ppl": _exp(safe.clamp(max=cap).mean()),
+        "median_ppl": _exp(finite.median()) if finite.numel() else None,
+        "max_nll": _finite(finite.max()) if finite.numel() else None,
+        "runaway": ((flat > cap) | bad).double().mean().item(),
+    }
+
+
+def octave_pairs(bands: list) -> list:
+    """The band pairs a readout gate is measured on: every octave among
+    ``bands`` (s, 2s) and the span from the shallowest to the deepest."""
+    bs = sorted(set(bands))
+    pairs = [(s, d) for s in bs for d in bs if d == 2 * s]
+    if len(bs) > 2 and (bs[0], bs[-1]) not in pairs:
+        pairs.append((bs[0], bs[-1]))
+    return pairs
+
+
+def best_threshold(ordinary: torch.Tensor, hot: torch.Tensor,
+                   probes: int = 201) -> tuple:
+    """The log-growth threshold a readout gate fires above.
+
+    Drawn from the ordinary positions' top percentile, and chosen for the
+    fewest runaways at or below it plus ordinary positions above it: the
+    smallest growth no ordinary position shows, where there is one — and
+    then moved halfway to the smallest runaway, so that a clean split on
+    this sample has room for the next one. Returns ``(threshold, missed,
+    false_alarms)``.
+    """
+    if not hot.numel() or not ordinary.numel():
+        return -math.inf, 0, 0
+    q = torch.linspace(0.99, 1.0, probes, device=ordinary.device)
+    grid = torch.unique(torch.quantile(ordinary.float(), q))
+    misses = (hot[None, :] <= grid[:, None]).sum(1)
+    alarms = (ordinary[None, :] > grid[:, None]).sum(1)
+    i = int((misses + alarms).argmin())
+    thr = float(grid[i])
+    if misses[i] == alarms[i] == 0:
+        thr = (thr + float(hot.min())) / 2
+    return thr, int(misses[i]), int(alarms[i])
+
+
+def gate_stats(nll_shallow: torch.Tensor, nll_deep: torch.Tensor,
+               log_growth: torch.Tensor, growth_from_shallow: torch.Tensor | None = None,
+               shallow_step: int | None = None) -> dict:
+    """What a readout gate between two bands would buy.
+
+    A cell that runs away at the deep band does so by growing, so wherever
+    the settled state has grown past a threshold since the shallow band the
+    readout can come from the shallow band instead — no knowledge of the
+    loss needed. ``log_growth`` is per position log(norm_deep / norm_shallow);
+    ``oracle`` is that gate told where the runaways are, ``gate`` what the
+    threshold alone achieves, ``shallow_at_hot`` what the runaways cost at the
+    shallow band. With ``growth_from_shallow`` ((steps+1, N): norm at each
+    step over the norm at the shallow band) ``first_seen`` says at which step
+    a runaway first shows, counting no step at or before ``shallow_step``.
+    """
+    nll_s = nll_shallow.reshape(-1).float()
+    nll_d = nll_deep.reshape(-1).float()
+    hot = ~(nll_d <= RUNAWAY_NATS)             # beyond the cap, or not finite
+    n_hot = int(hot.sum())
+    out = {"n": nll_d.numel(), "hot": n_hot, "hot_share": n_hot / nll_d.numel(),
+           "deep": robust_stats(nll_d), "shallow": robust_stats(nll_s)}
+    if not n_hot:
+        return out
+    s_hot = nll_s[hot]
+    out["shallow_at_hot"] = {
+        "median_nll": _finite(s_hot.median()),
+        "mean_nll": _finite(s_hot.mean()),
+        "share_hot": _finite((~(s_hot <= RUNAWAY_NATS)).double().mean(), 4)}
+    out["oracle"] = robust_stats(torch.where(hot, nll_s, nll_d))
+
+    lr = torch.nan_to_num(log_growth.reshape(-1), nan=math.inf, posinf=math.inf,
+                          neginf=-math.inf)
+    ordinary = lr[~hot]
+    finite = torch.isfinite(ordinary)
+    thr, missed, alarms = best_threshold(ordinary[finite], lr[hot])
+    alarms += int((~finite).sum())
+    out["gate"] = {
+        "threshold": _finite(thr), "missed": missed, "false_alarms": alarms,
+        "false_alarm_share": _finite(alarms / max(ordinary.numel(), 1), 6),
+        "gated": robust_stats(torch.where(lr > thr, nll_s, nll_d))}
+    if growth_from_shallow is not None:
+        over = torch.log(growth_from_shallow.float().clamp(min=1e-300)) > thr
+        over[:shallow_step + 1] = False                # not settled at S yet
+        seen = over.any(0)
+        first = torch.where(seen, over.float().argmax(0).float(),
+                            torch.full_like(seen, float("nan"), dtype=torch.float))
+        hot_seen = first[hot & seen]
+        out["first_seen"] = {
+            "hot_share": _finite(seen[hot].double().mean(), 4),
+            "hot_median_step": _finite(hot_seen.median(), 1) if hot_seen.numel() else None,
+            "hot_min_step": _finite(hot_seen.min(), 1) if hot_seen.numel() else None,
+            "ordinary_share": _finite(seen[~hot].double().mean(), 6)}
+    return out
 
 
 def nll_by_context(nll: torch.Tensor, width: int,
@@ -124,6 +247,28 @@ def state_trajectory(model, idx: torch.Tensor, steps: int) -> torch.Tensor:
         states = core_2d.step_field_2d(states, model.grid_width, params)
         traj.append(states)
     return torch.stack(traj)
+
+
+@torch.no_grad()
+def state_norms(model, idx: torch.Tensor, steps: int) -> torch.Tensor:
+    """(steps+1, B, L) state norms at each settling step.
+
+    A field2d rule is stepped in float64, so a runaway cascade stays
+    measurable long after its logits overflow. The other architectures step
+    through their own ``_step``, in their own dtype, where a cascade shows
+    up as an infinite norm — which is all a gate needs to see.
+    """
+    is_2d = getattr(model, "arch", None) == "field2d"
+    if not is_2d and not (hasattr(model, "emb") and hasattr(model, "_step")):
+        raise ValueError("state_norms needs a field model (emb and _step)")
+    params = tuple(p.double() for p in model.rule_params()) if is_2d else None
+    states = model.emb(idx).double() if is_2d else model.emb(idx)
+    out = [states.norm(dim=-1)]
+    for _ in range(steps):
+        states = (core_2d.step_field_2d(states, model.grid_width, params) if is_2d
+                  else model._step(states, None))       # no dropout module: as at readout
+        out.append(states.norm(dim=-1))
+    return torch.stack(out)
 
 
 @torch.no_grad()
@@ -173,6 +318,27 @@ def _batches(ids: torch.Tensor, seq_len: int, batch_size: int):
         items = [ds[j] for j in range(i, min(i + batch_size, len(ds)))]
         yield (torch.stack([x for x, _ in items]),
                torch.stack([y for _, y in items]))
+
+
+@torch.no_grad()
+def gate_report(model, nll: torch.Tensor, bands: list, ids: torch.Tensor,
+                seq_len: int, batch_size: int = 8, pairs=None) -> dict:
+    """``gate_stats`` for every octave among ``bands``, on the windows of
+    ``ids``. ``nll`` is (len(bands), N) over those windows, in the order
+    ``_batches`` yields them; the state norms are taken in that same order.
+    """
+    bands = list(bands)
+    deepest, K = max(bands), len(bands)
+    norms = torch.cat([state_norms(model, x, deepest).float().reshape(deepest + 1, -1)
+                       for x, _ in _batches(ids, seq_len, batch_size)], dim=1)
+    nll = nll.to(norms.device)
+    out = {}
+    for s, d in (octave_pairs(bands) if pairs is None else pairs):
+        shallow = norms[s:s + 1].clamp(min=1e-300)       # rows are steps, as bands are
+        out[f"{s}->{d}"] = gate_stats(
+            nll[bands.index(s)], nll[bands.index(d)], torch.log(norms[d:d + 1] / shallow),
+            norms / shallow, shallow_step=s)
+    return out
 
 
 def _finite(x: float, nd: int = 5):
@@ -230,9 +396,13 @@ def analyse_depths(model, val_ids: torch.Tensor, bands: list[int], seq_len: int,
     out["native"] = {
         "n_positions": nll.shape[1],
         "bands": band_stats(nll),
+        "robust": {str(T): robust_stats(nll[i]) for i, T in enumerate(bands)},
         "by_context": {str(T): _ppl_by_context(nll[i].view(-1, seq_len), W,
                                                context_edges)
                        for i, T in enumerate(bands)},
+        # 2b. A readout gate: are the deep bands' runaways ordinary at a
+        # shallower band, and visible in the state's growth since then?
+        "gate": gate_report(model, nll, list(bands), val_ids, seq_len, batch_size),
     }
 
     # 3. Long windows: does depth buy reach past the shallow band's T*W?
@@ -255,12 +425,18 @@ def analyse_depths(model, val_ids: torch.Tensor, bands: list[int], seq_len: int,
                      **band_stats(deep.reshape(len(bands), -1))},
             "by_context": {str(T): _ppl_by_context(nll[i], W, context_edges)
                            for i, T in enumerate(bands)},
+            "gate": gate_report(model, nll.reshape(len(bands), -1), list(bands), ids,
+                                long_seq_len, long_batch),
         }
     return out
 
 
 def _fmt(v, nd: int = 3) -> str:
     return "n/a" if v is None else f"{v:.{nd}f}"
+
+
+def _pct(v, nd: int = 1) -> str:
+    return "n/a" if v is None else f"{100 * v:.{nd}f}%"
 
 
 def _summary(name: str, r: dict) -> None:
@@ -280,8 +456,25 @@ def _summary(name: str, r: dict) -> None:
         ppl = "  ".join(f"T{T}:{_fmt(p, 2)}"
                         for T, p in zip(r["bands"], b["ppl"]))
         print(f"  {label:<10} {ppl}  | oracle {_fmt(b['oracle_ppl'], 2)}"
-              f" (gain {_fmt(100 * b['oracle_gain'], 1)}%)"
-              f"  ties {_fmt(100 * b['tie_rate'], 1)}%")
+              f" (gain {_pct(b['oracle_gain'])})"
+              f"  ties {_pct(b['tie_rate'])}")
+    # What the mean hides: capped perplexity and the share of runaways.
+    robust = r["native"]["robust"]
+    print("  capped     " + "  ".join(
+        f"T{T}:{_fmt(robust[str(T)]['capped_ppl'], 2)}"
+        f"/{100 * robust[str(T)]['runaway']:.3f}%" for T in r["bands"])
+        + "   (perplexity / runaway positions)")
+    # The readout gate: the deep band alone, then read from the shallow band
+    # wherever the deep state has grown since it.
+    for key, g in r["native"].get("gate", {}).items():
+        if not g["hot"] or g["hot_share"] > 0.5:
+            continue        # nothing to gate — or a band the model does not have
+        gt = g["gate"]
+        print(f"  gate {key:<9} deep {_fmt(g['deep']['capped_ppl'], 1)} -> "
+              f"{_fmt(gt['gated']['capped_ppl'], 1)}  (told where: {_fmt(g['oracle']['capped_ppl'], 1)}; "
+              f"shallow band alone: {_fmt(g['shallow']['capped_ppl'], 1)})  "
+              f"growth > {_fmt(gt['threshold'], 2)}: missed {gt['missed']}, "
+              f"false alarms {_pct(gt['false_alarm_share'], 3)}")
 
 
 def main():

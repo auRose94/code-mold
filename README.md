@@ -224,6 +224,88 @@ Reproduce with `python3 tsweep.py`, `python3 depth_analysis.py --battery`
 and `python3 plot_tsweep.py`; results live in `data/tsweep-fine.json`,
 `data/tsweep-multiband*.json` and `data/depth-analysis.json`.
 
+**Deeper anchors.** What does it take to push the plateau past T=90? All at
+2.2M on 320-token windows. Perplexities below are the *capped* ones on the
+standard validation slice — no position counts for more than 50 nats — with
+the share of positions that run away. Each fine-tune is ten epochs at lr 1e-4
+with one band per step sampled ∝ 1/depth:
+
+| model | T=8 | T=32 | T=64 | T=96 | T=128 | T=192 | T=256 |
+|---|---|---|---|---|---|---|---|
+| single band, T=8 | 13.2 | | | | | | |
+| 3-band baseline | 16.2 | 15.8 | 16.3 / 0.006% | 20.6 / 0.30% | 55.5 / 1.95% | | |
+| → five octaves, clamped | 16.3 | 16.3 | 16.7 / 0.014% | 19.3 / 0.19% | 35.8 / 1.25% | 7057 / 11.5% | |
+| → five octaves, clamped + tail | 15.3 | 15.3 | 15.5 / 0.011% | 16.7 / 0.11% | 18.8 / 0.27% | 52 / 2.1% | 3040 / 10% |
+| five octaves from scratch, clamped | 16.3 | 16.3 | 16.2 / 0.000% | 16.3 / 0.000% | 16.3 / 0.000% | 16.6 / 0.001% | 17.9 / 0.067% |
+| five octaves from scratch, clamped + tail | 16.0 | 16.0 | 16.1 / 0.005% | 16.2 / 0.010% | 16.4 / 0.033% | 16.7 / 0.033% | 17.1 / 0.033% |
+| **T=8 alone → three bands → five octaves, tail** | **12.8** | **13.1** | **13.2 / 0.002%** | **13.6 / 0.004%** | **14.2 / 0.004%** | **16.2 / 0.007%** | **19.8 / 0.013%** |
+
+- *Every octave from scratch, unguarded* (`--multi-depth 8,16,32,64,128
+  --band-sampling inv`: one band per step with probability ∝ 1/depth, so
+  five octaves cost 2.6x a single band instead of 31x): **diverges.** An
+  untrained rule amplifies ~1.47x per step, so a 128-step band is 10^21
+  and the backward pass overflows — mean train loss 2.9e28 in epoch 1,
+  NaN in epoch 2. Starting from the identity map instead
+  (`--zero-init-rule`, the rule's last layer at zero) does not save it:
+  as soon as the rule learns to move states the compounding is back.
+- *The cliff is a tail event, not a phase transition.* On the trainer's
+  validation set the 3-band model's **median** loss is flat from T=8 to
+  T=96 (3.08 → 3.09 nats) while the **mean** goes 3.7 → 114,709: 0.31% of
+  positions run away, to losses of 1e10, and their number roughly doubles
+  every 8 steps. Unclamped, those positions are the entire gradient of a
+  deep band — and the mean is a poor thing to select a checkpoint on.
+  Early stopping and checkpoint choice use the capped mean
+  (`train.py.model_score`); on the raw mean a from-scratch run stopped at
+  epoch 16 while every band was still improving, which is how it first
+  came out reading 30.
+- `--band-loss-clamp N` caps what one position may add to a band's loss,
+  and a non-finite gradient now skips its optimizer step instead of being
+  applied. With both, the from-scratch run survives. A clamped position
+  gets no gradient, though, so nothing teaches the model to fix it:
+  fine-tuning the settled 3-band model onto five octaves reads 22.7 at
+  T=128 unclamped (it is stable too), 35.8 clamped. `--band-loss-tail F`
+  lets a capped position keep a fraction F of its gradient; with clamp 20
+  and tail 0.05 that fine-tune reads 18.8. From scratch the tail changes
+  little: under the full schedule the clamp alone gives 16.3 flat from T=8
+  to T=128, and clamp plus tail 16.0 rising to 16.4.
+- **The recipe: one band, then bands, then octaves, each a fine-tune with
+  the tail.** Bands from scratch cost 1.30x at the native depth, and so do
+  octaves: a T=8 model reads 13.2, the same model band-aligned reads 13.5
+  at T=8 and 14.2 at T=32, where three bands from scratch read 15.7 and
+  15.8. Carried on to five octaves it is the best model at every band
+  through T=192, reads *better* at T=8 than the one-band model it started
+  from, and keeps runaways to 0.004% at T=128. From scratch the five
+  octaves give the flattest fields of all — 16.0 to 17.1, or 16.3 to 17.9,
+  across T=8 to T=256 — at a worse level than the staged route through
+  T=192; only at T=256 do they hold better (17.1 against 19.8).
+- Zero-initialising the rule is no help once the clamp is there: 41.3 at
+  T=8 against 40.2 for standard init, three bands from scratch.
+
+**A readout gate.** A runaway is late, and it is visible. The positions
+that explode at T=128 are ordinary at T=32 — a median 2.95 nats, against
+1.61 for all positions — and a cell gets there by growing: the settled
+state's norm since a shallow band separates the two almost perfectly. So
+read out from the shallow band wherever the deep state has grown past a
+threshold. `depth_analysis.gate_stats` finds it on the sample and, when
+the sample splits cleanly, sets it halfway to the smallest runaway. For
+the clamped-plus-tail fine-tune of the 3-band model, read at T=128:
+
+| read at T=128 | capped perplexity | runaways |
+|---|---|---|
+| the deep band alone | 18.8 | 0.27% |
+| **gated on growth since T=8** | **16.7** | 0.01% |
+| an oracle told where the runaways are | 16.6 | 0.00% |
+| the shallow band alone, T=32 | 15.3 | 0.00% |
+
+The gate misses 20 of 231 runaways and raises 9 false alarms in 84,000
+positions; on the 3-band baseline reading at T=128 the same gate takes
+55.5 to 23.2. Two limits. A runaway typically crosses the threshold only
+around step 100 of 128, so this guards a readout rather than ending the
+computation early. And it makes depth *safe*, not *useful*: even gated,
+T=128 reads worse than T=32 on windows T=32 can already span. A model
+taken through the whole recipe leaves the gate little to do — 0.004% of
+positions at T=128.
+
 ## Data pipeline
 
 `python3 -m nca_lm.data_pipeline` grows a **shard garden**: Project
@@ -232,7 +314,74 @@ Gutenberg prose (throttled, 1.2 s between requests, with backoff on
 exact-line deduplication; one streaming tokenization pass into
 memory-mappable int32 shards. Training (`train.py --shards-dir data/garden`)
 never holds the garden in RAM. The current garden is ~805M tokens in 101
-shards.
+shards. Two defects in it, for the record: the books are written first
+and the code last, so it is **97% prose**; and line-level deduplication
+guts code — the server's copy has no blank lines and no repeated line,
+in prose or code.
+
+**A code garden** is built without either defect:
+
+```bash
+python3 -m nca_lm.pypi_harvest --top 4000 --cache-dir ~/nca-pypi-src
+python3 -m nca_lm.code_garden --src ~/nca-pypi-src --out-dir data/garden-code --bpe-vocab 32768
+python3 train.py --shards-dir data/garden-code --val-shards-dir data/garden-code/holdout \
+    --tokenizer data/garden-code/tokenizer.json --vocab 32768
+```
+
+`pypi_harvest` downloads the most-downloaded packages, keeps those with a
+permissive licence (expression or classifier, then the licence field, then
+the LICENSE file; copyleft is vetoed at every stage) and writes their
+`.py` sources. `code_garden` turns them into documents: every source file
+and every docstring→task pair is its own document closed by `<|eos|>`, with
+blank lines and repetition intact, and only exact duplicate documents are
+dropped. The holdout is whole packages, drawn so that no package can
+dominate it: a plain per-package hash put `transformers` (52M chars) into a
+"2%" holdout that it then made up 72% of. Packages above 1.5 MB are
+training-only and the rest are drawn weighted by size — 2% of characters
+held over 400 draws, largest package 15% on average. A 32K tokenizer
+trained on the harvest comes with the garden.
+
+**A second garden, from documented functions.** The Stack v1's deduplicated
+function set (`bigcode/stack-dedup-python-fns`, ungated) holds 5.36M
+top-level Python functions; 98% of a 20,000 sample carry a docstring, so
+nearly each is a docstring→task pair on its own. `stack_fns` streams it
+into the same harvest format: `GROUP` consecutive functions make one
+package — the holdout unit, since nothing in the set names a repository —
+and the garden builder tokenizes it with the PyPI garden's tokenizer so one
+model can read both.
+
+```bash
+python3 -m nca_lm.stack_fns --cache-dir ~/nca-stack-fns --out-dir ~/nca-stack-fns/harvest
+python3 -m nca_lm.code_garden --src ~/nca-stack-fns/harvest \
+    --out-dir data/garden-fns --tokenizer data/garden-code/tokenizer.json
+```
+
+The set carries no licence column, so a garden built from it cannot run
+the harvest's per-file licence check; the dataset's terms leave that with
+the user.
+
+**A matched-parameter A/B.** `run_ab.sh` compares the three topologies
+that have the attention hop on equal terms: same garden, seed, schedule
+and band recipe, and the same *rule* parameter budget — which means a
+different hidden width per topology, because more perception slots means a
+narrower MLP (`nca_lm/shapes.py`). One pass over 56M tokens of the code
+garden, 25M rule parameters each (42M with embeddings), three bands
+sampled ∝ 1/depth; capped perplexity over the whole holdout at the end of
+the pass:
+
+| topology | hidden width | T=8 | T=16 | T=32 |
+|---|---|---|---|---|
+| **2D + hop** | 13,952 | **29.2** | **29.2** | **29.8** |
+| 3D + hop | 6,080 | 37.2 | 37.2 | 41.2 |
+| 4D + hop | 2,240 | 89.3 | 89.7 | 91.2 |
+
+With the hop already giving every cell its whole past, a further
+neighbourhood dimension buys no reach and pays for itself out of the MLP:
+3D costs 27% and 4D costs 3x at T=8. It also costs robustness. Read at
+T=64, twice past the deepest anchor, the 2D field has 0.28% runaways and
+the growth gate above catches all 724 of them; the 3D field has 3.7%, and
+even an oracle told where they are reads 44 against its own 36 at T=32.
+`bash run_ab.sh <garden> <work-dir> --dry-run` prints the three commands.
 
 ## Training as a service
 
@@ -257,18 +406,33 @@ reboots.
 - `nca_lm/data.py` — prose corpus download, BPE tokenizer, sliding windows
 - `nca_lm/code_data.py` — stdlib code corpus + docstring→task pairs
 - `nca_lm/data_pipeline.py` — shard gardens: throttled fetch, dedup, int32 shards
+- `nca_lm/pypi_harvest.py` — top-N PyPI harvest with a permissive-licence check
+- `nca_lm/code_garden.py` — harvested sources → documents, task pairs,
+  size-weighted package holdout, token shards
+- `nca_lm/stack_fns.py` — The Stack v1 documented functions → harvest in
+  the same format
+- `nca_lm/mix_gardens.py` — several gardens' shards under one directory, as
+  links, for a run that trains on all of them
+- `nca_lm/shapes.py` — rule parameter budgets and matched hidden widths
 - `nca_lm/signal_field.py`, `nca_lm/battery.py`, `nca_lm/reinforce.py` —
   error-signal fields, correctness battery, salt-and-food RLVR
 - `train.py` — training loop (`--corpus books|code`, `--arch`, `--shards-dir`,
-  `--multi-depth`, `--resume`, `--bf16`, `--optim8bit`, `--grad-checkpoint`)
+  `--multi-depth`, `--band-sampling`, `--band-loss-clamp`, `--eval-every`,
+  `--val-shards-dir`, `--tokenizer`, `--resume`, `--bf16`, `--optim8bit`,
+  `--grad-checkpoint`, `--ckpt-segment`, `--ckpt-dir`, `--epoch-eval-windows`,
+  `--device cuda`, `--zero-init-rule`)
 - `run_service.sh` — self-healing supervisor
+- `run_ab.sh` — the matched-parameter topology A/B
+- `bench_fit.py` — does a shape fit this GPU? memory, tokens/s, per depth
 - `generate.py` — sampling from a checkpoint (arch auto-detected from config)
 - `agent.py` — agentic loop: generate → execute → retry with error feedback
 - `distill_pairs.py` — teacher→JSONL task/solution pairs via llama-server
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 172 unit tests across all of the above
+- `nca_lm/tests/` — 326 unit tests across all of the above, including an
+  end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
+  checkpoint
 
 ## Usage
 
@@ -317,7 +481,13 @@ growing — at a 1.3x perplexity cost, and only for ~70 steps.
 - **Distill at scale.** 300 Qwen pairs is a demonstration, not a corpus;
   50–100K diverse pairs is the real test of instruction following.
 - **A stable plateau.** Remove the slow drift that ends the multi-band
-  plateau at T≈90 (norm penalty or bounded delta) without paying the 1.3x.
-- **1B+** needs more than 16 GB of VRAM or a more mature Blackwell driver.
+  plateau (see "Deeper anchors" above): a rule that cannot amplify.
+- **Billion-tier.** Measured on a 16 GB RTX 5060 Ti: with the code
+  garden's 32K vocabulary a 1.14B field leaves ~2 GB for everything beyond
+  weights, gradients and optimizer state — batch 2 at T=8 with no margin,
+  and no deeper band fits. The shape that fits and won the A/B is the 2D
+  field with the hop at D=2048, H=38,912: 558M rule parameters, 705M with
+  embeddings, 1,210 tokens/s at T=8 (622 at T=16, 310 at T=32) in 9.9 GB.
+  A true 1B multi-band run wants a larger card.
 - **Chemistry-kernel rules** (multiple species, transport, decay,
   refractory gates) — speculative, and the most alien thing on this list.
