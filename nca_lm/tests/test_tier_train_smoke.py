@@ -23,13 +23,13 @@ def _garden(tmp_path):
     return out, manifest
 
 
-def _train(tmp_path, out, extra, holdout=True):
+def _train(tmp_path, out, extra, holdout=True, arch="field2d-attn"):
     model_path = str(tmp_path / "model.pt")
     tier = lambda n: os.path.join(out, f"tier{n}")    # noqa: E731
     holdout_dir = (["--val-shards-dir", os.path.join(tier(2), "holdout")]
                    if holdout else [])
     proc = subprocess.run(
-        [sys.executable, "-u", "train.py", "--arch", "field2d-attn",
+        [sys.executable, "-u", "train.py", "--arch", arch,
          "--grid-width", "8",
          "--shards-dir", tier(2), *holdout_dir,
          "--tokenizer", os.path.join(out, "tokenizer.json"),

@@ -53,6 +53,19 @@ def load_model(path: str | None = None, device: str = "cuda",
             experts=cfg.get("experts", 8), top_k=cfg.get("top_k", 1),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
         )
+    elif arch == "field2d-attn-jev":
+        from nca_lm.model_2d_attn_jev import HEADS, NCA2DAttnJev_LM
+        model = NCA2DAttnJev_LM(
+            vocab_size=ckpt["vocab_size"],
+            d_model=cfg["d_model"], hidden=cfg["hidden"],
+            grid_width=cfg.get("grid_width", 64),
+            n_steps=max(1, cfg["steps"]),
+            dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
+            clock=cfg.get("clock", 0),
+            heads=[h for h in cfg.get("heads", "").split(",") if h] or list(HEADS),
+            tiers=cfg.get("tiers", 0) or 2,
+            head_kind=cfg.get("head_kind", "brier"),
+        )
     elif arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         model = NCA3D_LM(

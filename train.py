@@ -52,7 +52,7 @@ def marker_path_for(arch: str, base: str | None = None) -> str:
 
 # Arches whose forward accepts a ``steps`` override (multi-band capable).
 DEPTH_CAPABLE = ("field2d", "field2d-attn", "field2d-attn-moe",
-                 "field3d-attn", "field4d-attn")
+                 "field2d-attn-jev", "field3d-attn", "field4d-attn")
 
 # A held-out position loss above this (nats) is a cell running away, not a
 # hard token: settled fields fail at depth on a few of them, at 1e6 and up.
@@ -169,9 +169,18 @@ def with_auxiliary(loss: torch.Tensor, model, aux_weight: float) -> torch.Tensor
     return loss + aux_weight * aux if aux_weight and aux is not None else loss
 
 
+def logits_and_states(model, x, steps):
+    """The field's logits, and the states they were read from when the model
+    keeps them for its decision heads (``None`` for a model without)."""
+    if hasattr(model, "forward_states"):
+        return model.forward_states(x, steps)
+    return model(x, **({} if steps is None else {"steps": steps})), None
+
+
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
               bf16: bool = False, clamp: float = 0.0, tail: float = 0.0,
-              chosen: list | None = None, aux_weight: float = 0.0) -> float:
+              chosen: list | None = None, aux_weight: float = 0.0,
+              extra_loss=None) -> float:
     """One optimizer step's forward and backward. Returns the loss value.
 
     Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
@@ -187,13 +196,20 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     different gardens. ``chosen`` is the bands already drawn by
     ``choose_bands``, for a caller that must know the band before it can
     fetch the batch. ``aux_weight`` adds a routed rule's load-balancing term
-    (see ``with_auxiliary``).
+    (see ``with_auxiliary``). ``extra_loss(logits, states, y, depth)`` adds a
+    term of its own, or None for none; it joins what is backpropagated and
+    not the token loss the return value reports.
     """
     ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
            if bf16 else contextlib.nullcontext())
     if depths == [None]:
         with ctx:
-            loss = token_loss(model(x), y, clamp, tail)
+            logits, states = logits_and_states(model, x, None)
+            loss = token_loss(logits, y, clamp, tail)
+            extra = (extra_loss(logits, states, y, None)
+                     if extra_loss is not None else None)
+            if extra is not None:
+                loss = loss + extra
             with_auxiliary(loss, model, aux_weight).backward()
         return loss.item()
     if chosen is None:
@@ -205,9 +221,13 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     for d in chosen:
         xd, yd = (x[d], y[d]) if isinstance(x, dict) else (x, y)
         with ctx:
-            part = token_loss(model(xd, steps=d), yd, clamp, tail) / len(chosen)
-            with_auxiliary(part, model, aux_weight).backward()
-        total += part.item()
+            logits, states = logits_and_states(model, xd, d)
+            part = token_loss(logits, yd, clamp, tail)
+            extra = (extra_loss(logits, states, yd, d)
+                     if extra_loss is not None else None)
+            backward = part + (0 if extra is None else extra)
+            with_auxiliary(backward / len(chosen), model, aux_weight).backward()
+        total += (part / len(chosen)).item()
     return total
 
 
@@ -442,21 +462,33 @@ def train(args):
         """
         model.eval()
         total, capped, hot, n = 0.0, 0.0, 0, 0
+        seen_logits, seen_labels = {}, {}
         for i, (x, y) in enumerate(vdl if loader is None else loader):
             if max_batches is not None and i >= max_batches:
                 break
             x, y = x.to(device), y.to(device)
-            kw = {"steps": steps} if steps is not None else {}
-            logits = model(x, **kw)
+            logits, states = logits_and_states(model, x, steps)
             nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
                                   y.reshape(-1), reduction="none")
             total += nll.sum().item()
             capped += nll.clamp(max=RUNAWAY_NATS).sum().item()
             hot += int((nll > RUNAWAY_NATS).sum())
             n += nll.numel()
+            if head_names:
+                for name, head_logits in model.decisions(states).items():
+                    seen_logits.setdefault(name, []).append(
+                        head_logits.detach().reshape(-1, head_logits.size(-1)))
+                    seen_labels.setdefault(name, []).append(
+                        head_labels(name, logits, y, steps).reshape(-1))
         model.train()
         n = max(n, 1)
-        return {"loss": total / n, "capped": capped / n, "runaway": hot / n}
+        result = {"loss": total / n, "capped": capped / n, "runaway": hot / n}
+        if seen_logits:
+            from nca_lm import jev
+            result["heads"] = jev.head_scores(
+                {k: torch.cat(v) for k, v in seen_logits.items()},
+                {k: torch.cat(v) for k, v in seen_labels.items()})
+        return result
 
     def report(label: str, results: list, suffix: str = "") -> None:
         """The mean per band, then (for bands) the capped mean and the share
@@ -468,6 +500,13 @@ def train(args):
             print(f"{' ' * len(label)}capped val "
                   f"{band_ppl_str(depth_list, [r['capped'] for r in results])}"
                   f"  runaway {runaway}", flush=True)
+        scored = [(d, r["heads"]) for d, r in zip(depth_list, results)
+                  if r.get("heads")]
+        if scored:
+            from nca_lm import jev
+            print(f"{' ' * len(label)}heads     "
+                  + "  ".join(f"T{d}: {jev.scores_str(h)}" for d, h in scored),
+                  flush=True)
 
     def band_loader(d, every_window: bool):
         """What band ``d`` is scored on: its own garden's holdout when it has
@@ -480,6 +519,44 @@ def train(args):
         return torch.utils.data.DataLoader(
             band_vds.get(d, vds), batch_size=args.batch, shuffle=True,
             drop_last=False, num_workers=0, generator=g)
+
+    # Decision heads (field2d-attn-jev): what each is taught against. The
+    # tier head learns the rank of a band's own garden among them all, and
+    # nothing on a window from the main garden.
+    from nca_lm.model_2d_attn_jev import HEADS
+    head_names = ([h for h in args.heads.split(",") if h] if args.heads
+                  else (list(HEADS) if args.arch == "field2d-attn-jev" else []))
+    unknown = [h for h in head_names if h not in HEADS]
+    if unknown:
+        raise SystemExit(f"--heads: unknown {unknown}; choose from {list(HEADS)}")
+    if head_names and args.arch != "field2d-attn-jev":
+        raise SystemExit("--heads needs --arch field2d-attn-jev")
+    stop_ids = ([int(t) for t in args.stop_ids.split(",")] if args.stop_ids
+                else [i for i in (tok.token_to_id("<|im_end|>"),
+                                  tok.token_to_id("<|eos|>")) if i is not None])
+    if "stop" in head_names and not stop_ids:
+        raise SystemExit("a stop head needs --stop-ids: the tokenizer has "
+                         "neither <|im_end|> nor <|eos|>")
+    tier_index = {d: i for i, d in enumerate(sorted(band_gardens))}
+
+    def head_labels(name, logits, y, depth):
+        from nca_lm import jev
+        if name == "right":
+            return jev.right_labels(logits, y)
+        if name == "stop":
+            return jev.stop_labels(y, stop_ids)
+        if name == "tier":
+            return jev.tier_labels(y, tier_index.get(depth))
+        raise ValueError(f"no head named {name!r}")
+
+    def head_extra(logits, states, y, depth):
+        """The heads' calibration losses, weighted, or None."""
+        from nca_lm import jev
+        head_logits = model.decisions(states)
+        labels = {name: head_labels(name, logits, y, depth)
+                  for name in head_logits}
+        losses = jev.head_losses(head_logits, labels, kind=model.head_kind)
+        return args.head_weight * sum(losses.values()) if losses else None
 
     # --- model ---
     if args.arch == "attn":
@@ -508,6 +585,20 @@ def train(args):
             experts=args.experts, top_k=args.top_k, dropout=args.dropout,
             seed=args.seed, grad_checkpoint=args.grad_checkpoint,
         )
+    elif args.arch == "field2d-attn-jev":
+        from nca_lm.model_2d_attn_jev import NCA2DAttnJev_LM
+        model = NCA2DAttnJev_LM(
+            vocab_size=tok.get_vocab_size(),
+            d_model=args.d_model, hidden=args.hidden,
+            grid_width=args.grid_width, n_steps=max(1, args.steps),
+            dropout=args.dropout, seed=args.seed,
+            grad_checkpoint=args.grad_checkpoint, clock=args.clock,
+            heads=head_names,
+            tiers=args.tiers or max(2, len(band_gardens)),
+            head_kind=args.head_kind,
+        )
+        # the checkpoint records the count the heads were built with
+        args.tiers = model.tiers
     elif args.arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
         model = NCA3D_LM(
@@ -575,6 +666,10 @@ def train(args):
         "field2d-attn-moe": (f"arch=field2d-attn-moe grid_width={args.grid_width} "
                              f"steps={args.steps} +attention-hop "
                              f"experts={args.experts} top_k={args.top_k}"),
+        "field2d-attn-jev": (f"arch=field2d-attn-jev grid_width={args.grid_width} "
+                             f"steps={args.steps} +attention-hop "
+                             f"heads={head_names} "
+                             f"clock={args.clock}"),
         "field3d": (f"arch=field3d grid={args.grid_width}x{args.grid_height} "
                     f"steps={args.steps} (reach ~{args.steps * args.grid_width * args.grid_height} tokens)"),
         "field3d-attn": (f"arch=field3d-attn grid={args.grid_width}x{args.grid_height} "
@@ -703,7 +798,8 @@ def train(args):
             loss = band_step(model, bx, by, depth_list, band_probs, band_rng,
                              bf16=bf16_enabled, clamp=args.band_loss_clamp,
                              tail=args.band_loss_tail, chosen=chosen,
-                             aux_weight=args.aux_weight)
+                             aux_weight=args.aux_weight,
+                             extra_loss=head_extra if head_names else None)
             grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
             if finite:
                 opt.step()
@@ -812,8 +908,9 @@ if __name__ == "__main__":
     p.add_argument("--shards-dir", type=str, default=None,
                    help="token shard dir from data_pipeline (overrides corpus)")
     p.add_argument("--arch", choices=["field", "attn", "field2d", "field2d-attn",
-                                      "field2d-attn-moe", "field3d", "field3d-attn",
-                                      "field4d", "field4d-attn"],
+                                      "field2d-attn-moe", "field2d-attn-jev",
+                                      "field3d", "field3d-attn", "field4d",
+                                      "field4d-attn"],
                    default="field")
     p.add_argument("--grid-width", type=int, default=64,
                    help="2D/3D/4D wrapped-grid width")
@@ -912,6 +1009,22 @@ if __name__ == "__main__":
     p.add_argument("--aux-weight", type=float, default=0.01,
                    help="field2d-attn-moe: weight of the load-balancing term, "
                         "summed over the settled steps")
+    p.add_argument("--heads", type=str, default="", metavar="NAMES",
+                   help="field2d-attn-jev: decision heads on every cell, "
+                        "comma-separated from right,stop,tier (default none)")
+    p.add_argument("--head-weight", type=float, default=1.0,
+                   help="field2d-attn-jev: weight of the heads' calibration "
+                        "losses against the token loss")
+    p.add_argument("--head-kind", choices=["brier", "log"], default="brier",
+                   help="field2d-attn-jev: the proper scoring rule the heads "
+                        "are trained with")
+    p.add_argument("--tiers", type=int, default=0,
+                   help="field2d-attn-jev: choices of the tier head (default: "
+                        "the number of band gardens)")
+    p.add_argument("--stop-ids", type=str, default=None, metavar="IDS",
+                   help="field2d-attn-jev: token ids that end a turn for the "
+                        "stop head (default: <|im_end|> and <|eos|> if the "
+                        "tokenizer has them)")
     p.add_argument("--val-shards-dir", type=str, default=None,
                    help="separate validation shard dir (a garden's package-"
                         "level holdout); default: the tail 5%% of --shards-dir")
