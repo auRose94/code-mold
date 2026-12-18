@@ -108,6 +108,19 @@ def settle(states: torch.Tensor, radius: int, params: RuleParams,
     return states
 
 
+def gather_dtype(states: torch.Tensor) -> torch.dtype:
+    """Precision to gather a neighbourhood in.
+
+    Under autocast the rule's first matmul reads the perception in low
+    precision anyway; gathering in it halves the transient memory of a
+    wide neighbourhood. (42 slots at D=2048 are about 2.5 GB in fp32,
+    which is what kept a billion-tier 4D+hop off a 16 GB card.)
+    """
+    if torch.is_autocast_enabled(states.device.type):
+        return torch.get_autocast_dtype(states.device.type)
+    return states.dtype
+
+
 def _plain_steps(step, states: torch.Tensor, n: int, dropout) -> torch.Tensor:
     for _ in range(n):
         states = step(states, dropout)

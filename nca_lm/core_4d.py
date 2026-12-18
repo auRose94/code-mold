@@ -20,6 +20,8 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
+from . import core
+
 
 def causal_offsets_4d():
     """The 40 causal (dx, dy, dz, dl) offsets in fixed documented order."""
@@ -55,6 +57,7 @@ def build_causal_percept_4d(states: torch.Tensor, width: int, height: int,
         raise ValueError(
             f"grid too thin for causal 4D: need W*H*(Z-1) >= W+1, got "
             f"{width}*{height}*({depth}-1) < {width}+1")
+    states = states.to(core.gather_dtype(states))
     B, L, D = states.shape
     plane = width * height
     slab = plane * depth
