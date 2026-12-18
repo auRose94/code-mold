@@ -13,22 +13,28 @@ import torch.nn as nn
 from nca_lm import core
 from nca_lm.model_2d_attn import NCA2DAttn_LM
 
+# The questions a cell can be asked. ``tier`` is asked for by name only:
+# labelled with its band's own garden, the label says which depth the cell
+# runs at, and that is all the head learns (measured on the tier corpus:
+# sure of T=8 and T=16, and calling T=32 the same as T=16 at 0.96).
 HEADS = ("right", "stop", "tier")
+DEFAULT_HEADS = ("right", "stop")
 
 
 class NCA2DAttnJev_LM(NCA2DAttn_LM):
     """2D+hop field with a decision head per question on every cell.
 
-    ``heads`` names the questions from ``HEADS``; ``tiers`` is how many
-    answer tiers the ``tier`` head chooses between; ``head_kind`` is the
-    proper scoring rule the trainer asks for ("brier" or "log").
+    ``heads`` names the questions from ``HEADS`` (``DEFAULT_HEADS`` unless
+    given); ``tiers`` is how many answer tiers the ``tier`` head chooses
+    between; ``head_kind`` is the proper scoring rule the trainer asks for
+    ("brier" or "log").
     """
 
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 64, n_steps: int = 16, dropout: float = 0.0,
                  seed: int = 0, grad_checkpoint: bool = False,
                  ckpt_segment: int = 1, clock: int = 0, clock_read: bool = False,
-                 heads=HEADS, tiers: int = 2, head_kind: str = "brier"):
+                 heads=DEFAULT_HEADS, tiers: int = 2, head_kind: str = "brier"):
         super().__init__(vocab_size=vocab_size, d_model=d_model, hidden=hidden,
                          grid_width=grid_width, n_steps=n_steps, dropout=dropout,
                          seed=seed, grad_checkpoint=grad_checkpoint,

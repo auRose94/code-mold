@@ -7,7 +7,7 @@ import torch
 
 from nca_lm import decisions, jev
 from nca_lm.model_2d_attn import NCA2DAttn_LM
-from nca_lm.model_2d_attn_jev import HEADS, NCA2DAttnJev_LM
+from nca_lm.model_2d_attn_jev import DEFAULT_HEADS, HEADS, NCA2DAttnJev_LM
 
 SHAPE = dict(vocab_size=32, d_model=8, hidden=16, grid_width=4, n_steps=3)
 
@@ -27,8 +27,10 @@ def test_the_heads_are_the_only_addition():
     assert torch.equal(base(x, steps=1), headed(x, steps=1))
     _, states = headed.forward_states(x, steps=2)
     head_logits = headed.decisions(states)
-    assert set(head_logits) == set(HEADS)
-    assert head_logits["tier"].shape == (2, 12, 2)
+    # right and stop by default; tier only when named, and never the only
+    # thing a band's garden can teach: which depth it is
+    assert set(head_logits) == {"right", "stop"} == set(DEFAULT_HEADS)
+    assert set(HEADS) == {"right", "stop", "tier"}
     assert head_logits["right"].shape == (2, 12, 2)
     # zero: the uniform distribution, confidence 0
     assert all(torch.equal(h, torch.zeros_like(h)) for h in head_logits.values())
@@ -39,6 +41,8 @@ def test_the_heads_are_the_only_addition():
 def test_named_heads_only_and_sanity_checks():
     _, headed = _pair(heads=["right"], tiers=5)
     assert set(headed.decisions(headed.forward_states(torch.randint(0, 32, (1, 6)))[1])) == {"right"}
+    _, tiered = _pair(heads=["tier"], tiers=5)
+    assert tiered.decisions(torch.zeros(2, 6, 8))["tier"].shape == (2, 6, 5)
     with pytest.raises(ValueError):
         NCA2DAttnJev_LM(**SHAPE, heads=["wrong"])
     with pytest.raises(ValueError):
@@ -122,10 +126,10 @@ def test_trains_with_heads_and_scores_them(tmp_path):
         tmp_path, out, ["--clock", "2"], arch="field2d-attn-jev")
     assert proc.returncode == 0, log
     assert "arch=field2d-attn-jev" in log
-    assert "heads=['right', 'stop', 'tier']" in log
+    assert "heads=['right', 'stop']" in log
     heads = [line for line in log.splitlines() if line.lstrip().startswith("heads")]
     assert heads and "T1:" in heads[-1] and "T2:" in heads[-1]
-    assert all(name in heads[-1] for name in ("right", "stop", "tier"))
+    assert all(name in heads[-1] for name in ("right", "stop"))
 
     # the checkpoint names the model class and keeps every head
     import generate
@@ -135,4 +139,4 @@ def test_trains_with_heads_and_scores_them(tmp_path):
     model, _ = generate.load_model(model_path, device="cpu",
                                    tokenizer_path=os.path.join(out, "tokenizer.json"))
     assert isinstance(model, NCA2DAttnJev_LM)
-    assert model.head_names == HEADS and model.tiers == 2
+    assert model.head_names == DEFAULT_HEADS and model.tiers == 2

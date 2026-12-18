@@ -54,7 +54,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
         )
     elif arch == "field2d-attn-jev":
-        from nca_lm.model_2d_attn_jev import HEADS, NCA2DAttnJev_LM
+        from nca_lm.model_2d_attn_jev import DEFAULT_HEADS, NCA2DAttnJev_LM
         model = NCA2DAttnJev_LM(
             vocab_size=ckpt["vocab_size"],
             d_model=cfg["d_model"], hidden=cfg["hidden"],
@@ -62,7 +62,8 @@ def load_model(path: str | None = None, device: str = "cuda",
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
             clock=cfg.get("clock", 0), clock_read=cfg.get("clock_read", False),
-            heads=[h for h in cfg.get("heads", "").split(",") if h] or list(HEADS),
+            heads=[h for h in cfg.get("heads", "").split(",") if h]
+            or list(DEFAULT_HEADS),
             tiers=cfg.get("tiers", 0) or 2,
             head_kind=cfg.get("head_kind", "brier"),
         )

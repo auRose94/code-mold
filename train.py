@@ -523,9 +523,9 @@ def train(args):
     # Decision heads (field2d-attn-jev): what each is taught against. The
     # tier head learns the rank of a band's own garden among them all, and
     # nothing on a window from the main garden.
-    from nca_lm.model_2d_attn_jev import HEADS
+    from nca_lm.model_2d_attn_jev import DEFAULT_HEADS, HEADS
     head_names = ([h for h in args.heads.split(",") if h] if args.heads
-                  else (list(HEADS) if args.arch == "field2d-attn-jev" else []))
+                  else (list(DEFAULT_HEADS) if args.arch == "field2d-attn-jev" else []))
     unknown = [h for h in head_names if h not in HEADS]
     if unknown:
         raise SystemExit(f"--heads: unknown {unknown}; choose from {list(HEADS)}")
@@ -1017,7 +1017,8 @@ if __name__ == "__main__":
                         "summed over the settled steps")
     p.add_argument("--heads", type=str, default="", metavar="NAMES",
                    help="field2d-attn-jev: decision heads on every cell, "
-                        "comma-separated from right,stop,tier (default none)")
+                        "comma-separated from right,stop,tier (default: "
+                        "right,stop; tier only when named)")
     p.add_argument("--head-weight", type=float, default=1.0,
                    help="field2d-attn-jev: weight of the heads' calibration "
                         "losses against the token loss")
