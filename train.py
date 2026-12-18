@@ -187,9 +187,19 @@ def clip_grad_norm_safe(parameters, max_norm: float) -> tuple[float, bool]:
     return total, True
 
 
-def get_device() -> torch.device:
+def get_device(requested: str = "auto") -> torch.device:
+    """``auto`` takes CUDA where it is there and the CPU otherwise; ``cuda``
+    refuses to run without it. A card that falls off the bus leaves CUDA
+    unavailable to every process on the machine, and a long run that
+    quietly carried on on the CPU would look alive for days.
+    """
+    if requested == "cpu":
+        return torch.device("cpu")
     if torch.cuda.is_available():
         return torch.device("cuda")
+    if requested == "cuda":
+        raise SystemExit("CUDA was asked for (--device cuda) and is not available;"
+                         " not falling back to the CPU")
     return torch.device("cpu")
 
 
@@ -198,7 +208,7 @@ def count_params(m: NCA_LM) -> int:
 
 
 def train(args):
-    device = get_device()
+    device = get_device(args.device)
     torch.manual_seed(args.seed)
 
     print(f"device: {device}")
@@ -700,6 +710,9 @@ if __name__ == "__main__":
                    help="checkpoint path (default data/model.pt)")
     p.add_argument("--resume", action="store_true",
                    help="continue from data/checkpoint.pt if present")
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                   help="cuda refuses to run without it instead of falling back to "
+                        "the CPU")
     p.add_argument("--fresh", action="store_true",
                    help="delete checkpoint + completion marker at start")
     p.add_argument("--ckpt-dir", default=None,

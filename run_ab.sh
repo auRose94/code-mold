@@ -93,7 +93,8 @@ run_arm() {
     --save-every "$AB_SAVE_EVERY"
     # The deepest band backpropagates through 32 steps; without per-step
     # checkpointing that alone overflows an 8 GB card.
-    --grad-checkpoint --bf16 --num-workers 0 --seed 0 --out "$WORK/model-$name.pt"
+    --grad-checkpoint --bf16 --num-workers 0 --seed 0 --device cuda \
+    --out "$WORK/model-$name.pt"
     "${RESUME[@]}" $AB_EXTRA)
   echo "=== arm $name: $arch, rule budget $AB_BUDGET -> hidden $hidden; start $(date +%T) ==="
   if [ "$DRY" = 1 ]; then

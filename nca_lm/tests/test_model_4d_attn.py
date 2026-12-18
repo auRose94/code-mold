@@ -11,7 +11,7 @@ from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
 from train import (DEPTH_CAPABLE, RUNAWAY_NATS, band_ppl_str, band_step,
                    band_weights, checkpoint_path_for, clip_grad_norm_safe,
-                   marker_path_for, model_score, parse_depths, token_loss)
+                   get_device, marker_path_for, model_score, parse_depths, token_loss)
 
 
 def small4d(**kw):
@@ -112,6 +112,19 @@ class TestParseDepthsAndWeights:
         assert checkpoint_path_for("field2d", base) == os.path.join(base, "checkpoint-field2d.pt")
         assert marker_path_for("field2d", base) == os.path.join(base, "TRAINING_COMPLETE-field2d")
         assert checkpoint_path_for("field2d").startswith(DATA_DIR)
+
+    def test_device(self):
+        # Asking for the CPU is honoured; auto takes CUDA where there is one;
+        # and where there is none, asking for CUDA by name is an error rather
+        # than a silent fallback to the CPU.
+        has_gpu = torch.cuda.is_available()
+        assert get_device("cpu").type == "cpu"
+        assert get_device("auto").type == ("cuda" if has_gpu else "cpu")
+        if has_gpu:
+            assert get_device("cuda").type == "cuda"
+        else:
+            with pytest.raises(SystemExit):
+                get_device("cuda")
 
     def test_model_score_is_not_moved_by_runaway_positions(self):
         # A deep band's raw mean is its tail; selection must see the rest.
