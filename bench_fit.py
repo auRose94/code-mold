@@ -25,8 +25,15 @@ import torch.nn.functional as F
 
 
 def stall_limit(times: list, factor: float = 12.0, floor: float = 20.0) -> float:
-    """Seconds after which the current step counts as stalled."""
-    return max(floor, factor * statistics.median(times)) if times else floor
+    """Seconds after which the current step counts as stalled.
+
+    Until three steps are timed there is no median to compare with, and a
+    deep-band step legitimately takes a minute: only a quarter of an hour
+    counts as wedged.
+    """
+    if len(times) < 3:
+        return 900.0
+    return max(floor, factor * statistics.median(times[-30:]))
 
 
 def main():
@@ -92,7 +99,7 @@ def main():
         limit = stall_limit(times[-30:])
         if dt > limit:
             print(f"STALL: step {i} took {dt:.0f}s (limit {limit:.0f}s) — "
-                  "GPU context appears wedged; exiting hard", flush=True)
+                  f"GPU context appears wedged; exiting hard", flush=True)
             os._exit(3)
         times.append(dt)
         losses.append(loss.item())
