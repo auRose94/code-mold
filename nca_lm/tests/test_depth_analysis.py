@@ -188,6 +188,33 @@ class TestGateStats:
                                    "hot_min_step": 3.0, "ordinary_share": 0.0}
 
 
+class TestGateReport:
+    def test_growth_is_measured_from_the_shallow_bands_step(self, monkeypatch):
+        # State norms are 1 + step everywhere, except column 3 of each window,
+        # which doubles every step once past the shallow band (step 8) and
+        # runs away at the deep band (step 16).
+        def fake_norms(model, x, steps):
+            out = (1.0 + torch.arange(steps + 1).float().view(-1, 1, 1)).expand(
+                steps + 1, *x.shape).clone()
+            for k in range(10, steps + 1):
+                out[k, :, 3] = 1.0 + k * 2.0 ** (k - 8)
+            return out
+        monkeypatch.setattr(da, "state_norms", fake_norms)
+        bands = [8, 16]
+        ids = torch.arange(4 * 12 + 1)         # four windows of 12 tokens
+        nll = torch.full((2, 4 * 12), 2.0)
+        nll[1, 3::12] = 1e6
+        g = da.gate_report(None, nll, bands, ids, 12, batch_size=2)["8->16"]
+        assert g["hot"] == 4
+        assert g["gate"]["missed"] == 0 and g["gate"]["false_alarms"] == 0
+        # Halfway in log between 17/9 (an ordinary cell, step 8 -> 16) and
+        # 4097/9 (a runaway): measured from the shallow band, not from step 0.
+        assert g["gate"]["threshold"] == pytest.approx(
+            (math.log(17 / 9) + math.log(4097 / 9)) / 2, abs=1e-3)
+        assert g["first_seen"]["hot_median_step"] == 13.0
+        assert g["first_seen"]["ordinary_share"] == 0.0
+
+
 class TestStateNorms:
     def test_matches_the_trajectory(self):
         torch.manual_seed(0)

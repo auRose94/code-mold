@@ -325,11 +325,10 @@ def gate_report(model, nll: torch.Tensor, bands: list, ids: torch.Tensor,
                        for x, _ in _batches(ids, seq_len, batch_size)], dim=1)
     out = {}
     for s, d in (octave_pairs(bands) if pairs is None else pairs):
-        i, j = bands.index(s), bands.index(d)
-        growth = norms / norms[i:i + 1].clamp(min=1e-300)
+        shallow = norms[s:s + 1].clamp(min=1e-300)       # rows are steps, as bands are
         out[f"{s}->{d}"] = gate_stats(
-            nll[i], nll[j], torch.log(norms[j] / norms[i:i + 1].clamp(min=1e-300)),
-            growth, shallow_step=s)
+            nll[bands.index(s)], nll[bands.index(d)], torch.log(norms[d:d + 1] / shallow),
+            norms / shallow, shallow_step=s)
     return out
 
 
