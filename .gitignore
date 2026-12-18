@@ -26,3 +26,6 @@ __pycache__/
 
 # Reproducible from its seed (python3 -m nca_lm.tiers).
 data/tiers/
+
+# Copied from the teacher model directory for local probes.
+data/probes/extrap/
