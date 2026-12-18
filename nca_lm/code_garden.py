@@ -19,9 +19,12 @@ import sys
 import numpy as np
 
 from nca_lm.code_data import SOLUTION_HEADER, TASK_PREFIX, extract_task_pairs
-from nca_lm.pypi_harvest import split_holdout
+from nca_lm.pypi_harvest import holdout_set
 
 DOC_HEADER = "# ---- "
+# Packages larger than this are training-only: holding one out whole would
+# make it most of the holdout.
+HOLDOUT_CAP = 1_500_000
 
 
 def split_sources(text: str) -> list[tuple[str, str]]:
@@ -83,11 +86,14 @@ class ShardWriter:
 
 def build_garden(src_dir: str, tokenizer, out_dir: str,
                  shard_tokens: int = 8_000_000, holdout_fraction: float = 0.02,
-                 seed: int = 0, with_tasks: bool = True) -> dict:
+                 seed: int = 0, with_tasks: bool = True,
+                 holdout_cap: int = HOLDOUT_CAP) -> dict:
     """Tokenize every harvested package into train and holdout shards.
 
     Streams one package at a time: memory is flat in the size of the garden.
-    Writes ``garden.json`` with the stats it returns.
+    Writes ``garden.json`` with the stats it returns. The holdout is whole
+    packages, drawn so that no single package dominates it (pypi_harvest.
+    holdout_set); packages above ``holdout_cap`` bytes are training-only.
     """
     eos = tokenizer.token_to_id("<|eos|>")
     if eos is None:
@@ -100,6 +106,9 @@ def build_garden(src_dir: str, tokenizer, out_dir: str,
             if rec.get("status") == "accepted" and rec.get("file"):
                 records.append(rec)
     records.sort(key=lambda r: r["rank"])
+    sizes = {r["project"]: os.path.getsize(os.path.join(src_dir, "src", r["file"]))
+             for r in records if os.path.exists(os.path.join(src_dir, "src", r["file"]))}
+    held = holdout_set(sizes, holdout_fraction, seed, holdout_cap)
 
     writers = {"train": ShardWriter(out_dir, shard_tokens),
                "holdout": ShardWriter(os.path.join(out_dir, "holdout"), shard_tokens)}
@@ -123,8 +132,7 @@ def build_garden(src_dir: str, tokenizer, out_dir: str,
             continue
         with open(path, encoding="utf-8") as f:
             sources = split_sources(f.read())
-        split = ("holdout" if split_holdout(rec["project"], holdout_fraction, seed)
-                 else "train")
+        split = "holdout" if rec["project"] in held else "train"
         stats["packages"] += 1
         for _, source in sources:
             docs = [source] + (task_documents(source) if with_tasks else [])
@@ -139,6 +147,10 @@ def build_garden(src_dir: str, tokenizer, out_dir: str,
     stats["tokens"] = {k: w.total for k, w in writers.items()}
     stats["shards"] = {k: w.n_shards for k, w in writers.items()}
     stats["holdout_fraction"] = holdout_fraction
+    stats["holdout_cap_bytes"] = holdout_cap
+    stats["holdout_projects"] = sorted(held)
+    stats["holdout_largest_share"] = round(
+        max(sizes[p] for p in held) / max(1, sum(sizes[p] for p in held)), 4)
     with open(os.path.join(out_dir, "garden.json"), "w") as f:
         json.dump(stats, f, indent=2)
     return stats
@@ -171,7 +183,10 @@ def main():
                     help="train a tokenizer of this size on the harvest")
     ap.add_argument("--bpe-chars", type=int, default=200_000_000)
     ap.add_argument("--shard-tokens", type=int, default=8_000_000)
-    ap.add_argument("--holdout-fraction", type=float, default=0.02)
+    ap.add_argument("--holdout-fraction", type=float, default=0.02,
+                    help="target share of all characters held out (whole packages)")
+    ap.add_argument("--holdout-cap", type=int, default=HOLDOUT_CAP,
+                    help="packages above this many bytes are training-only")
     ap.add_argument("--no-tasks", action="store_true")
     args = ap.parse_args()
     from tokenizers import Tokenizer
@@ -183,7 +198,8 @@ def main():
     else:
         tok = Tokenizer.from_file(args.tokenizer)
     stats = build_garden(args.src, tok, args.out_dir, args.shard_tokens,
-                         args.holdout_fraction, with_tasks=not args.no_tasks)
+                         args.holdout_fraction, holdout_cap=args.holdout_cap,
+                         with_tasks=not args.no_tasks)
     print(json.dumps(stats), flush=True)
 
 

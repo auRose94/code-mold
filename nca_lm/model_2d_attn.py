@@ -19,12 +19,13 @@ class NCA2DAttn_LM(nn.Module):
 
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 64, n_steps: int = 16, dropout: float = 0.0,
-                 seed: int = 0, radius: int = 0):
+                 seed: int = 0, radius: int = 0, grad_checkpoint: bool = False):
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.grid_width = grid_width
         self.n_steps = n_steps
+        self.grad_checkpoint = grad_checkpoint
         self.arch = "field2d-attn"
 
         g = torch.Generator().manual_seed(seed)
@@ -36,21 +37,24 @@ class NCA2DAttn_LM(nn.Module):
         self.b1 = nn.Parameter(torch.zeros(hidden))
         self.w2 = nn.Parameter(torch.empty(d_model, hidden))
         self.b2 = nn.Parameter(torch.zeros(d_model))
-        nn.init.normal_(self.w1, std=0.02, generator=g)
-        nn.init.normal_(self.w2, std=0.02, generator=g)
+        # Xavier-normal init, as in the 3D/4D hop fields: a fixed std ignores
+        # fan-in, and would give this topology a different starting scale in
+        # a matched comparison.
+        nn.init.xavier_normal_(self.w1, generator=g)
+        nn.init.xavier_normal_(self.w2, generator=g)
 
         # Tiny single-head attention hop (no output projection).
         self.wq = nn.Parameter(torch.empty(d_model, d_model))
         self.wk = nn.Parameter(torch.empty(d_model, d_model))
         self.wv = nn.Parameter(torch.empty(d_model, d_model))
         for w in (self.wq, self.wk, self.wv):
-            nn.init.normal_(w, std=0.02, generator=g)
+            nn.init.xavier_normal_(w, generator=g)
 
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
         self.w_out = nn.Parameter(torch.empty(vocab_size, d_model))
         self.b_out = nn.Parameter(torch.zeros(vocab_size))
-        nn.init.normal_(self.w_out, std=0.02, generator=g)
+        nn.init.xavier_normal_(self.w_out, generator=g)
 
     @property
     def n_params(self) -> int:
@@ -79,7 +83,14 @@ class NCA2DAttn_LM(nn.Module):
         loops = self.n_steps if steps is None else max(1, steps)
         states = self.emb(idx)
         for _ in range(loops):
-            states = self._step(states, self.dropout)
+            if self.grad_checkpoint and self.training \
+                    and torch.is_grad_enabled():
+                # Recompute activations in backward: deep bands then cost
+                # one step's activations instead of T of them.
+                states = torch.utils.checkpoint.checkpoint(
+                    self._step, states, self.dropout, use_reentrant=False)
+            else:
+                states = self._step(states, self.dropout)
         return core.readout(states, self.w_out, self.b_out)
 
     @torch.no_grad()

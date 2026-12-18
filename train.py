@@ -254,15 +254,15 @@ def train(args):
                  else "every band every step"))
 
     @torch.no_grad()
-    def evaluate(steps=None, max_batches=None) -> float:
+    def evaluate(steps=None, max_batches=None, loader=None) -> float:
         """Mean held-out loss at one depth.
 
-        ``max_batches`` caps the run to a fixed head of the holdout: the
-        cheap learning-curve points; the epoch-end score uses all of it.
+        ``max_batches`` stops after that many batches of ``loader``: the
+        cheap learning-curve points. The epoch-end score uses all of ``vdl``.
         """
         model.eval()
         total, n = 0.0, 0
-        for i, (x, y) in enumerate(vdl):
+        for i, (x, y) in enumerate(vdl if loader is None else loader):
             if max_batches is not None and i >= max_batches:
                 break
             x, y = x.to(device), y.to(device)
@@ -274,6 +274,14 @@ def train(args):
             n += len(x)
         model.train()
         return total / max(n, 1)
+
+    def head_loader():
+        """The same random subset of the holdout every time: a head of the
+        shard file is just whichever package was harvested first."""
+        g = torch.Generator().manual_seed(args.seed + 1)
+        return torch.utils.data.DataLoader(
+            vds, batch_size=args.batch, shuffle=True, drop_last=False,
+            num_workers=0, generator=g)
 
     # --- model ---
     if args.arch == "attn":
@@ -291,6 +299,7 @@ def train(args):
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
+            grad_checkpoint=args.grad_checkpoint,
         )
     elif args.arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
@@ -468,11 +477,12 @@ def train(args):
                     "torch_rng": torch.get_rng_state(),
                 }, ckpt_path)
             if args.eval_every and step % args.eval_every == 0:
-                # Learning-curve point on a fixed head of the holdout, so
-                # single-pass runs can be compared before they finish.
+                # Learning-curve point on a fixed random subset of the
+                # holdout, so single-pass runs can be compared mid-flight.
                 n_batches = (math.ceil(args.eval_windows / args.batch)
                              if args.eval_windows else None)
-                mid = [evaluate(d, n_batches) for d in depth_list]
+                mid = [evaluate(d, n_batches, head_loader() if n_batches else None)
+                       for d in depth_list]
                 print(f"  eval step {step:>6}  val "
                       f"{band_ppl_str(depth_list, mid)}  ({time.time()-t0:.0f}s)",
                       flush=True)

@@ -98,7 +98,7 @@ class TestBuildGarden:
         # Every character of the test text must occur in the training
         # sample, or a byte-level BPE maps it to <|unk|> and loses it.
         tok = train_tokenizer(string.printable + SRC_A + SRC_B + SRC_DUP, vocab_size=400)
-        monkeypatch.setattr(cg, "split_holdout", lambda p, f=0.0, s=0: p == "beta")
+        monkeypatch.setattr(cg, "holdout_set", lambda sizes, f=0.0, s=0, cap=0: {"beta"})
         out = tmp_path / "garden"
         stats = cg.build_garden(str(tmp_path), tok, str(out), shard_tokens=64)
 

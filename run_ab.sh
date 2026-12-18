@@ -12,8 +12,8 @@
 #
 # Knobs (environment): AB_DEVICE=0 AB_D_MODEL=256 AB_BUDGET=25000000
 #   AB_SEQ=1024 AB_BATCH=4 AB_EPOCHS=1 AB_LR=3e-4 AB_BANDS=8,16,32
-#   AB_SAMPLING=inv AB_EVAL_EVERY=2000 AB_SAVE_EVERY=1000
-#   AB_EXTRA="..." (more train.py arguments)
+#   AB_SAMPLING=inv AB_EVAL_EVERY=2000 AB_EVAL_WINDOWS=512
+#   AB_SAVE_EVERY=1000 AB_EXTRA="..." (more train.py arguments)
 
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -46,6 +46,7 @@ AB_LR=${AB_LR:-3e-4}
 AB_BANDS=${AB_BANDS:-8,16,32}
 AB_SAMPLING=${AB_SAMPLING:-inv}
 AB_EVAL_EVERY=${AB_EVAL_EVERY:-2000}
+AB_EVAL_WINDOWS=${AB_EVAL_WINDOWS:-512}
 AB_SAVE_EVERY=${AB_SAVE_EVERY:-1000}
 AB_EXTRA=${AB_EXTRA:-}
 
@@ -83,8 +84,11 @@ run_arm() {
     --seq-len "$AB_SEQ" --batch "$AB_BATCH" --steps 8
     --multi-depth "$AB_BANDS" --band-sampling "$AB_SAMPLING"
     --epochs "$AB_EPOCHS" --lr "$AB_LR" --dropout 0.0 --patience 1000000
-    --eval-every "$AB_EVAL_EVERY" --save-every "$AB_SAVE_EVERY"
-    --bf16 --num-workers 0 --seed 0 --out "$WORK/model-$name.pt"
+    --eval-every "$AB_EVAL_EVERY" --eval-windows "$AB_EVAL_WINDOWS"
+    --save-every "$AB_SAVE_EVERY"
+    # The deepest band backpropagates through 32 steps; without per-step
+    # checkpointing that alone overflows an 8 GB card.
+    --grad-checkpoint --bf16 --num-workers 0 --seed 0 --out "$WORK/model-$name.pt"
     "${RESUME[@]}" $AB_EXTRA)
   echo "=== arm $name: $arch, rule budget $AB_BUDGET -> hidden $hidden; start $(date +%T) ==="
   if [ "$DRY" = 1 ]; then

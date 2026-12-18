@@ -58,6 +58,7 @@ def test_everything_else_is_identical(tmp_path):
     for needle in ("--d-model 256", "--seq-len 1024", "--batch 4", "--steps 8",
                    "--multi-depth 8,16,32", "--band-sampling inv", "--epochs 1",
                    "--seed 0", "--dropout 0.0", "--eval-every 2000",
+                   "--eval-windows 512", "--grad-checkpoint",
                    f"--shards-dir {tmp_path}/garden ",
                    f"--val-shards-dir {tmp_path}/garden/holdout ",
                    f"--tokenizer {tmp_path}/garden/tokenizer.json"):
@@ -80,11 +81,12 @@ def test_knobs_come_from_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("AB_BANDS", "8,16")
     monkeypatch.setenv("AB_SAMPLING", "uniform")
     monkeypatch.setenv("AB_EVAL_EVERY", "0")
+    monkeypatch.setenv("AB_EVAL_WINDOWS", "64")
     monkeypatch.setenv("AB_EXTRA", "--lr 1e-4")
     (cmd,) = arms(dry_run(tmp_path, "3d")).values()
     for needle in ("--d-model 128", "--seq-len 512", "--batch 2", "--epochs 3",
                    "--multi-depth 8,16", "--band-sampling uniform",
-                   "--eval-every 0", "--lr 1e-4"):
+                   "--eval-every 0", "--eval-windows 64", "--lr 1e-4"):
         assert needle in cmd, needle
 
 

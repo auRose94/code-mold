@@ -1,5 +1,6 @@
 """Tests for the attention-hop field and the 3D wrapped-grid field."""
 
+import pytest
 import torch
 
 from nca_lm import core, core_attn, core_3d
@@ -253,3 +254,77 @@ class TestXavierInit:
         loss = torch.nn.functional.cross_entropy(
             m(idx).reshape(-1, 8192), idx.reshape(-1))
         assert loss.item() < 2.5 * math.log(8192), loss.item()
+
+    @pytest.mark.parametrize("arch", ["field2d-attn", "field3d-attn", "field4d-attn"])
+    def test_every_hop_field_starts_at_the_same_scale(self, arch):
+        """A matched comparison needs one init: Xavier for rule and readout."""
+        import math
+        import tsweep
+        cfg = {"vocab": 256, "d_model": 32, "hidden": 64, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        m = tsweep.build_model(arch, cfg, 8)
+        for w in (m.w1, m.w2, m.w_out):
+            fan_in, fan_out = w.shape[1], w.shape[0]
+            assert w.std().item() == pytest.approx(
+                (2.0 / (fan_in + fan_out)) ** 0.5, rel=0.2)
+        x = torch.arange(64)[None, :] % 256
+        with torch.no_grad():
+            logits = m(x)
+        # Eight steps at a sane scale do not blow the loss away from ln(V).
+        loss = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, 256), x.reshape(-1))
+        assert loss.item() < 2.5 * math.log(256), loss.item()
+
+
+class TestGradCheckpoint:
+    """Checkpointing trades compute for memory; it must not change the maths."""
+
+    @pytest.mark.parametrize("arch", ["field2d-attn", "field3d-attn", "field4d-attn"])
+    def test_same_logits_and_gradients_as_the_plain_forward(self, arch):
+        import tsweep
+        torch.manual_seed(0)
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 16, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        x = torch.randint(0, 32, (2, 16))
+        model = tsweep.build_model(arch, cfg, 3)
+        model.train()
+
+        model.grad_checkpoint = False
+        plain = model(x)
+        plain.square().sum().backward()
+        expected = {n: (None if p.grad is None else p.grad.clone())
+                    for n, p in model.named_parameters()}
+
+        model.zero_grad()
+        model.grad_checkpoint = True
+        recompute = model(x)
+        recompute.square().sum().backward()
+        assert torch.allclose(plain, recompute, atol=1e-5)
+        for n, p in model.named_parameters():
+            # err_vec only enters through the error signal: ungraded either way.
+            if expected[n] is None:
+                assert p.grad is None, n
+            else:
+                assert torch.allclose(expected[n], p.grad, atol=1e-5), n
+
+    def test_ignored_outside_training(self):
+        """Evaluation and generation must not pay for recomputation."""
+        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=16, grid_width=4,
+                         n_steps=3, grad_checkpoint=True)
+        m.eval()
+        calls = []
+        step = m._step
+        m._step = lambda states, dropout: (calls.append(1), step(states, dropout))[1]
+        x = torch.randint(0, 32, (1, 16))
+        with torch.no_grad():
+            m(x)
+        # Each step ran exactly once: nothing is recomputed at evaluation.
+        assert len(calls) == m.n_steps
+
+        calls.clear()
+        m.train()
+        m(x).square().sum().backward()
+        # In training every step runs once more, for its backward pass.
+        assert len(calls) == 2 * m.n_steps

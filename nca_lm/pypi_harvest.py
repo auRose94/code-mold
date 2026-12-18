@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -170,6 +171,40 @@ def split_holdout(project: str, fraction: float = 0.02, seed: int = 0) -> bool:
     """Deterministic package-level holdout, so no package straddles the split."""
     h = hashlib.sha256(f"{seed}:{project}".encode()).digest()
     return int.from_bytes(h[:8], "big") / 2**64 < fraction
+
+
+def _weighted_key(project: str, chars: int, seed: int) -> float:
+    """Efraimidis-Spirakis: the k largest of u^(1/w) are a weighted sample.
+
+    ``u`` comes from the project's hash, so the draw is deterministic. The
+    key is returned as ``log(u) / w``, which ranks identically to ``u^(1/w)``
+    and does not underflow for large weights.
+    """
+    h = hashlib.sha256(f"{seed}:{project}".encode()).digest()
+    u = (int.from_bytes(h, "big") + 0.5) / 2**256
+    return math.log(u) / chars
+
+
+def holdout_set(sizes: dict[str, int], fraction: float = 0.02, seed: int = 0,
+                cap: int = 1_500_000) -> set[str]:
+    """Projects to hold out whole: about ``fraction`` of all characters.
+
+    Package sizes are heavy-tailed, and a plain per-package hash draws by
+    count: it put ``transformers`` (52M chars) into a "2%" holdout that it
+    then made up 72% of. Packages above ``cap`` stay in training; among the
+    rest each is drawn with probability proportional to its size, so the
+    holdout mirrors the candidates and no package can dominate it.
+    """
+    cands = {p: c for p, c in sizes.items() if 0 < c <= cap}
+    if not cands or fraction <= 0:
+        return set()
+    s, squares = sum(cands.values()), sum(c * c for c in cands.values())
+    # k weighted draws hold about k * squares / s characters in expectation.
+    target = fraction * sum(sizes.values())
+    k = min(len(cands), max(1, round(target * s / squares)))
+    ranked = sorted(cands, key=lambda p: _weighted_key(p, cands[p], seed),
+                    reverse=True)
+    return set(ranked[:k])
 
 
 def get(url: str, throttle: float = 0.6, timeout: float = 60.0,
