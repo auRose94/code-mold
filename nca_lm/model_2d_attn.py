@@ -69,10 +69,16 @@ class NCA2DAttn_LM(nn.Module):
                          *self.rule_params(), dropout=dropout)
         return states + delta
 
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
-        """Teacher-forced next-token logits ``(B, L) -> (B, L, V)``."""
+    def forward(self, idx: torch.Tensor,
+                steps: int | None = None) -> torch.Tensor:
+        """Teacher-forced next-token logits ``(B, L) -> (B, L, V)``.
+
+        ``steps`` overrides the settling depth (multi-band training and
+        inference-time compute); ``None`` means the trained depth.
+        """
+        loops = self.n_steps if steps is None else max(1, steps)
         states = self.emb(idx)
-        for _ in range(self.n_steps):
+        for _ in range(loops):
             states = self._step(states, self.dropout)
         return core.readout(states, self.w_out, self.b_out)
 

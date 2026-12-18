@@ -65,6 +65,7 @@ def test_garden_to_checkpoint(tmp_path, arch, grid):
          "--d-model", "16", "--hidden", "16", "--steps", "2", "--seq-len", "64",
          "--epochs", "1", "--batch", "4", "--lr", "1e-3", "--dropout", "0.0",
          "--num-workers", "0", "--multi-depth", "1,2", "--band-sampling", "inv",
+         "--eval-every", "5", "--eval-windows", "4",
          "--save-every", "0", "--out", str(out)],
         cwd=ROOT, capture_output=True, text=True, timeout=300,
         env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
@@ -72,6 +73,9 @@ def test_garden_to_checkpoint(tmp_path, arch, grid):
     assert proc.returncode == 0, log
     assert "multi-band training: depths [1, 2], one band per step" in log
     assert "val T1:" in log and "T2:" in log
+    # A learning-curve point mid-epoch, scored at both bands.
+    mid = [line for line in log.splitlines() if "eval step" in line]
+    assert mid and "T1:" in mid[-1] and "T2:" in mid[-1], log
     assert "saved model" in log and out.exists()
 
     import torch

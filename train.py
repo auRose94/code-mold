@@ -46,7 +46,7 @@ def marker_path_for(arch: str) -> str:
 
 
 # Arches whose forward accepts a ``steps`` override (multi-band capable).
-DEPTH_CAPABLE = ("field2d", "field3d-attn", "field4d-attn")
+DEPTH_CAPABLE = ("field2d", "field2d-attn", "field3d-attn", "field4d-attn")
 
 
 def parse_depths(spec: str | None) -> list:
@@ -70,6 +70,13 @@ def band_weights(depths: list, mode: str) -> list:
         raise ValueError(f"unknown band sampling {mode!r}")
     total = sum(w)
     return [x / total for x in w]
+
+
+def band_ppl_str(depths: list, losses: list) -> str:
+    """``'T8:50.1  T16:49.5'``: one perplexity per band, in band order."""
+    return "  ".join(
+        f"T{d if d is not None else '*'}:{math.exp(min(v, 20)):.1f}"
+        for d, v in zip(depths, losses))
 
 
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
@@ -247,10 +254,17 @@ def train(args):
                  else "every band every step"))
 
     @torch.no_grad()
-    def evaluate(steps=None) -> float:
+    def evaluate(steps=None, max_batches=None) -> float:
+        """Mean held-out loss at one depth.
+
+        ``max_batches`` caps the run to a fixed head of the holdout: the
+        cheap learning-curve points; the epoch-end score uses all of it.
+        """
         model.eval()
         total, n = 0.0, 0
-        for x, y in vdl:
+        for i, (x, y) in enumerate(vdl):
+            if max_batches is not None and i >= max_batches:
+                break
             x, y = x.to(device), y.to(device)
             kw = {"steps": steps} if steps is not None else {}
             logits = model(x, **kw)
@@ -453,16 +467,23 @@ def train(args):
                     "patience_count": patience_count,
                     "torch_rng": torch.get_rng_state(),
                 }, ckpt_path)
+            if args.eval_every and step % args.eval_every == 0:
+                # Learning-curve point on a fixed head of the holdout, so
+                # single-pass runs can be compared before they finish.
+                n_batches = (math.ceil(args.eval_windows / args.batch)
+                             if args.eval_windows else None)
+                mid = [evaluate(d, n_batches) for d in depth_list]
+                print(f"  eval step {step:>6}  val "
+                      f"{band_ppl_str(depth_list, mid)}  ({time.time()-t0:.0f}s)",
+                      flush=True)
 
         epoch_loss = total_loss / max(len(dl), 1)
         steps_into_epoch = 0
         val_losses = [evaluate(d) for d in depth_list]
         val_loss = sum(val_losses) / len(val_losses)
-        ppl_str = "  ".join(
-            f"T{d if d is not None else '*'}:{math.exp(min(v, 20)):.1f}"
-            for d, v in zip(depth_list, val_losses))
         print(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f}  "
-              f"val {ppl_str}  ({time.time()-t0:.0f}s)", flush=True)
+              f"val {band_ppl_str(depth_list, val_losses)}  ({time.time()-t0:.0f}s)",
+              flush=True)
 
         # Early stopping + best-checkpoint tracking (best_state on CPU).
         if val_loss < best_val - 1e-4:
@@ -551,6 +572,10 @@ if __name__ == "__main__":
                    help="delete checkpoint + completion marker at start")
     p.add_argument("--save-every", type=int, default=500,
                    help="mid-epoch checkpoint interval in steps (0=off)")
+    p.add_argument("--eval-every", type=int, default=0,
+                   help="mid-epoch validation interval in steps (0=off)")
+    p.add_argument("--eval-windows", type=int, default=256,
+                   help="holdout windows per mid-epoch validation (0=all)")
     p.add_argument("--bf16", action="store_true",
                    help="bf16 autocast (NVIDIA tensor cores)")
     p.add_argument("--optim8bit", action="store_true",

@@ -37,6 +37,9 @@ def main():
     ap.add_argument("--hidden", type=int, required=True)
     ap.add_argument("--grid-width", type=int, default=32)
     ap.add_argument("--grid-height", type=int, default=8)
+    ap.add_argument("--grid-depth", type=int, default=4,
+                    help="4D only: cells per column of a layer")
+    ap.add_argument("--grid-layers", type=int, default=2, help="4D only")
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--batch", type=int, default=4)
@@ -52,13 +55,16 @@ def main():
     device = torch.device("cuda")
     cfg = {"vocab": args.vocab, "d_model": args.d_model, "hidden": args.hidden,
            "grid_width": args.grid_width, "grid_height": args.grid_height,
+           "grid_depth": args.grid_depth, "grid_layers": args.grid_layers,
            "dropout": 0.05, "seed": 0}
     model = tsweep.build_model(args.arch, cfg, args.steps).to(device)
     model.grad_checkpoint = args.grad_checkpoint
     model.train()
     n_params = sum(p.numel() for p in model.parameters())
+    grid = (f"{args.grid_width}x{args.grid_height}x{args.grid_depth}x{args.grid_layers}"
+            if args.arch == "field4d-attn" else f"{args.grid_width}x{args.grid_height}")
     print(f"arch={args.arch} D={args.d_model} H={args.hidden} params={n_params:,} "
-          f"seq={args.seq_len} batch={args.batch} T={args.steps} "
+          f"grid={grid} seq={args.seq_len} batch={args.batch} T={args.steps} "
           f"grad_checkpoint={args.grad_checkpoint}", flush=True)
 
     opt = bnb.optim.AdamW8bit(model.parameters(), lr=1e-4, weight_decay=0.01)
@@ -97,6 +103,7 @@ def main():
         "arch": args.arch, "d_model": args.d_model, "hidden": args.hidden,
         "params": n_params, "seq_len": args.seq_len, "batch": args.batch,
         "steps": args.steps, "grad_checkpoint": args.grad_checkpoint,
+        "grid": grid,
         "iters": args.iters,
         "median_s_per_step": round(statistics.median(steady), 4),
         "tokens_per_s": round(tok_s),

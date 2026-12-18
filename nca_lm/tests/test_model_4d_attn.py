@@ -1,3 +1,4 @@
+import math
 import random
 
 import pytest
@@ -6,7 +7,8 @@ import torch.nn.functional as F
 
 from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
-from train import DEPTH_CAPABLE, band_step, band_weights, parse_depths
+from train import (DEPTH_CAPABLE, band_ppl_str, band_step, band_weights,
+                   parse_depths)
 
 
 def small4d(**kw):
@@ -83,6 +85,24 @@ class TestParseDepthsAndWeights:
                "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
         for arch in DEPTH_CAPABLE:
             assert tsweep.build_model(arch, cfg, 2) is not None
+
+    def test_every_depth_capable_arch_takes_a_depth_override(self):
+        import torch
+        import tsweep
+        cfg = {"vocab": 32, "d_model": 8, "hidden": 8, "grid_width": 4,
+               "grid_height": 4, "grid_depth": 2, "grid_layers": 2}
+        x = torch.randint(0, 32, (2, 16))
+        for arch in DEPTH_CAPABLE:
+            model = tsweep.build_model(arch, cfg, 3).eval()
+            with torch.no_grad():
+                trained_depth = model(x)
+                assert model(x, steps=3).equal(trained_depth)
+                assert not model(x, steps=1).equal(trained_depth)
+
+    def test_band_ppl_str(self):
+        assert band_ppl_str([8, 16], [math.log(50.0), math.log(49.5)]) == "T8:50.0  T16:49.5"
+        assert band_ppl_str([None], [math.log(40.0)]) == "T*:40.0"
+        assert band_ppl_str([8], [100.0]) == f"T8:{math.exp(20):.1f}"  # capped, no overflow
 
 
 def grads_of(model, x, y, steps):
