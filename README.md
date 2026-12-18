@@ -292,6 +292,25 @@ training-only and the rest are drawn weighted by size — 2% of characters
 held over 400 draws, largest package 15% on average. A 32K tokenizer
 trained on the harvest comes with the garden.
 
+**A second garden, from documented functions.** The Stack v1's deduplicated
+function set (`bigcode/stack-dedup-python-fns`, ungated) holds 5.36M
+top-level Python functions and every one carries a docstring, so each is a
+docstring→task pair on its own. `stack_fns` streams it into the same
+harvest format: `GROUP` consecutive functions make one package — the
+holdout unit, since nothing in the set names a repository — and the garden
+builder tokenizes it with the PyPI garden's tokenizer so one model can
+read both.
+
+```bash
+python3 -m nca_lm.stack_fns --cache-dir ~/nca-stack-fns --out-dir ~/nca-stack-fns/harvest
+python3 -m nca_lm.code_garden --src ~/nca-stack-fns/harvest \
+    --out-dir data/garden-fns --tokenizer data/garden-code/tokenizer.json
+```
+
+The set carries no licence column, so a garden built from it cannot run
+the harvest's per-file licence check; the dataset's terms leave that with
+the user.
+
 **A matched-parameter A/B.** `run_ab.sh` compares the three topologies
 that have the attention hop on equal terms: same garden, seed, schedule
 and band recipe, and the same *rule* parameter budget — which means a
@@ -325,6 +344,8 @@ reboots.
 - `nca_lm/pypi_harvest.py` — top-N PyPI harvest with a permissive-licence check
 - `nca_lm/code_garden.py` — harvested sources → documents, task pairs,
   size-weighted package holdout, token shards
+- `nca_lm/stack_fns.py` — The Stack v1 documented functions → harvest in
+  the same format
 - `nca_lm/shapes.py` — rule parameter budgets and matched hidden widths
 - `nca_lm/signal_field.py`, `nca_lm/battery.py`, `nca_lm/reinforce.py` —
   error-signal fields, correctness battery, salt-and-food RLVR
@@ -341,7 +362,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 291 unit tests across all of the above, including an
+- `nca_lm/tests/` — 303 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
