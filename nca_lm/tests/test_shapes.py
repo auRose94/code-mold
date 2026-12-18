@@ -50,3 +50,39 @@ class TestMatchedHidden:
 
     def test_small_budgets_stay_positive(self):
         assert shapes.matched_hidden("field4d-attn", 8, 1) == 64
+
+
+MOE_CFG = {**CFG, "experts": 4, "top_k": 2}
+
+
+class TestMoeBudget:
+    def test_matches_the_built_model(self):
+        built = tsweep.build_model("field2d-attn-moe", MOE_CFG, 1)
+        rule = sum(p.numel() for p in built.rule_params())
+        router = built.w_router.numel() + built.b_router.numel()
+        assert shapes.rule_params("field2d-attn-moe", CFG["d_model"],
+                                  CFG["hidden"], experts=4) == rule + router
+
+    def test_one_expert_is_the_dense_rule_plus_its_router(self):
+        dense = shapes.rule_params("field2d-attn", CFG["d_model"], 128)
+        moe1 = shapes.rule_params("field2d-attn-moe", CFG["d_model"], 128,
+                                  experts=1)
+        assert moe1 == dense + (shapes.SLOTS["field2d-attn"] * CFG["d_model"] + 1)
+
+    def test_eight_experts_cost_eight_dense_rules_plus_one_router(self):
+        D, H, E = 256, 512, 8
+        per_expert = shapes.rule_params("field2d-attn", D, H)
+        total = shapes.rule_params("field2d-attn-moe", D, H, experts=E)
+        assert total == E * per_expert + (6 * D + 1) * E
+
+    def test_matched_hidden_splits_one_budget_across_experts(self):
+        budget = 25_000_000
+        h = shapes.matched_hidden("field2d-attn-moe", 256, budget, experts=8)
+        assert h % 64 == 0 and h > 0
+        # Narrower than the dense arm, and still on budget.
+        assert h < shapes.matched_hidden("field2d-attn", 256, budget)
+        size = shapes.rule_params("field2d-attn-moe", 256, h, experts=8)
+        assert 0.98 < size / budget < 1.02
+
+    def test_small_budgets_stay_positive(self):
+        assert shapes.matched_hidden("field2d-attn-moe", 8, 1, experts=8) == 64
