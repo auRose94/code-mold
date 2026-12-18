@@ -187,7 +187,7 @@ class NCA2DAttn_LM(nn.Module):
                 ctx = self._read(torch.cat([traj[k - 1], new_traj[k - 1]], dim=1),
                                  k - 1)
                 percept2d = core_2d.build_causal_percept_2d(ctx, W)[:, -1:]
-                pooled = core_attn.causal_attention_pool(ctx, *self.attn_params())[:, -1:]
+                pooled = core_attn.causal_attention_last(ctx, *self.attn_params())
                 new_traj.append(new_traj[-1] + core.mlp(
                     torch.cat([percept2d, pooled], dim=-1),
                     *self.rule_params()))

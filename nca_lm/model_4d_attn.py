@@ -139,8 +139,7 @@ class NCA4DAttn_LM(nn.Module):
             for k in range(1, self.n_steps + 1):
                 ctx = torch.cat([traj[k - 1], new_traj[k - 1]], dim=1)
                 percept = core_4d.build_causal_percept_4d(ctx, W, H, Z)[:, -1:]
-                pooled = core_attn.causal_attention_pool(
-                    ctx, *self.attn_params())[:, -1:]
+                pooled = core_attn.causal_attention_last(ctx, *self.attn_params())
                 new_traj.append(new_traj[-1] + core.mlp(
                     torch.cat([percept, pooled], dim=-1),
                     *self.rule_params()))

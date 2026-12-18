@@ -166,8 +166,7 @@ class NCA2DAttnMoE_LM(nn.Module):
             for k in range(1, self.n_steps + 1):
                 ctx = torch.cat([traj[k - 1], new_traj[k - 1]], dim=1)
                 percept2d = core_2d.build_causal_percept_2d(ctx, W)[:, -1:]
-                pooled = core_attn.causal_attention_pool(
-                    ctx, *self.attn_params())[:, -1:]
+                pooled = core_attn.causal_attention_last(ctx, *self.attn_params())
                 new_traj.append(new_traj[-1] + self._delta(
                     torch.cat([percept2d, pooled], dim=-1), dropout=None)[0])
             traj = [torch.cat([t, nt], dim=1) for t, nt in zip(traj, new_traj)]
