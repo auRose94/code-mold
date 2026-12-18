@@ -392,6 +392,8 @@ reboots.
   size-weighted package holdout, token shards
 - `nca_lm/stack_fns.py` — The Stack v1 documented functions → harvest in
   the same format
+- `nca_lm/mix_gardens.py` — several gardens' shards under one directory, as
+  links, for a run that trains on all of them
 - `nca_lm/shapes.py` — rule parameter budgets and matched hidden widths
 - `nca_lm/signal_field.py`, `nca_lm/battery.py`, `nca_lm/reinforce.py` —
   error-signal fields, correctness battery, salt-and-food RLVR
@@ -408,7 +410,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 319 unit tests across all of the above, including an
+- `nca_lm/tests/` — 325 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
