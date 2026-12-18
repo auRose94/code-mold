@@ -224,7 +224,21 @@ class TestStateNorms:
         assert norms.shape == (6, 2, 16) and norms.dtype == torch.float64
         assert torch.allclose(norms, da.state_trajectory(m, x, 5).norm(dim=-1))
 
-    def test_rejects_other_archs(self):
+    def test_a_hop_model_steps_through_its_own_step(self):
+        from nca_lm.model_2d_attn import NCA2DAttn_LM
+        torch.manual_seed(0)
+        m = NCA2DAttn_LM(vocab_size=32, d_model=8, hidden=8, grid_width=8, n_steps=4).eval()
+        x = torch.randint(0, 32, (2, 16))
+        norms = da.state_norms(m, x, 3)
+        assert norms.shape == (4, 2, 16)
+        with torch.no_grad():
+            states = m.emb(x)
+            assert torch.allclose(norms[0], states.norm(dim=-1))
+            for k in range(1, 4):
+                states = m._step(states, None)
+                assert torch.allclose(norms[k], states.norm(dim=-1))
+
+    def test_rejects_things_that_are_not_fields(self):
         with pytest.raises(ValueError):
             da.state_norms(torch.nn.Identity(), torch.zeros(1, 1, dtype=torch.long), 1)
 

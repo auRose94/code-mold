@@ -250,15 +250,22 @@ def state_trajectory(model, idx: torch.Tensor, steps: int) -> torch.Tensor:
 
 @torch.no_grad()
 def state_norms(model, idx: torch.Tensor, steps: int) -> torch.Tensor:
-    """(steps+1, B, L) state norms of a field2d rule, in float64 so a runaway
-    cascade stays measurable long after its logits overflow."""
-    if getattr(model, "arch", None) != "field2d":
-        raise ValueError("state_norms supports arch=field2d only")
-    params = tuple(p.double() for p in model.rule_params())
-    states = model.emb(idx).double()
+    """(steps+1, B, L) state norms at each settling step.
+
+    A field2d rule is stepped in float64, so a runaway cascade stays
+    measurable long after its logits overflow. The other architectures step
+    through their own ``_step``, in their own dtype, where a cascade shows
+    up as an infinite norm — which is all a gate needs to see.
+    """
+    is_2d = getattr(model, "arch", None) == "field2d"
+    if not is_2d and not (hasattr(model, "emb") and hasattr(model, "_step")):
+        raise ValueError("state_norms needs a field model (emb and _step)")
+    params = tuple(p.double() for p in model.rule_params()) if is_2d else None
+    states = model.emb(idx).double() if is_2d else model.emb(idx)
     out = [states.norm(dim=-1)]
     for _ in range(steps):
-        states = core_2d.step_field_2d(states, model.grid_width, params)
+        states = (core_2d.step_field_2d(states, model.grid_width, params) if is_2d
+                  else model._step(states, None))       # no dropout module: as at readout
         out.append(states.norm(dim=-1))
     return torch.stack(out)
 
