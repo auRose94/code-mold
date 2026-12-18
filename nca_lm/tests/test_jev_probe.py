@@ -80,11 +80,16 @@ class _Dots:
 
 def test_the_dial_report_reads_the_token_and_the_head():
     eos = 999
-    rows = [{"token": t, "p_stop": p} for t, p in
-            zip([120, 120, 46, 120, 120, 46, eos, 120, 46], [0.1, 0.1, 0.1, 0.1, 0.9, 0.99, 1.0, 1.0, 1.0])]
-    dial = jev_probe.dial_report({16: [rows]}, _Dots, eos, {16: 2}, thresholds=(0.5,))
-    # the end token lets two sentences through; the head ends it after one
-    assert dial["end token"][16]["sentences"] == [2]
-    assert dial["stop head 0.5"][16]["sentences"] == [1]
-    assert dial["end token"][16]["exact"] == 1.0
-    assert dial["stop head 0.5"][16]["mean"] == 1.0
+    ended = [{"token": t, "p_stop": p} for t, p in
+             zip([120, 120, 46, 120, 120, 46, eos, 120, 46],
+                 [0.1, 0.1, 0.1, 0.1, 0.9, 0.99, 1.0, 1.0, 1.0])]
+    # cut off after its second sentence: the right count, but never ended
+    cut = [{"token": t, "p_stop": 0.1} for t in [120, 120, 46, 120, 120, 46]]
+    dial = jev_probe.dial_report({16: [ended, cut]}, _Dots, eos, {16: 2}, thresholds=(0.5,))
+    by_token, by_head = dial["end token"][16], dial["stop head 0.5"][16]
+    # the end token lets two sentences through both; the head ends the first after one
+    assert by_token["sentences"] == [2, 2] and by_head["sentences"] == [1, 2]
+    assert by_token["ended"] == [True, False] and by_head["ended"] == [True, False]
+    # an answer that was cut off is not exact, whatever it had said by then
+    assert by_token["exact"] == 0.5 and by_token["ended_share"] == 0.5
+    assert by_head["exact"] == 0.0 and by_head["mean"] == 1.5

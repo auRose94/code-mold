@@ -102,7 +102,11 @@ def dial_report(traces: dict, tokenizer, eos: int, taught: dict,
                 thresholds=(0.5, 0.7, 0.9)) -> dict:
     """Sentences each band says when the turn ends at the end token, and
     when it ends where the stop head says so. ``traces`` is
-    ``{band: [rows per prompt]}``; ``taught`` maps a band to its tier."""
+    ``{band: [rows per prompt]}``; ``taught`` maps a band to its tier.
+
+    A turn that never ended before the trace ran out is not exact, whatever
+    it had said by then: an answer cut off after its fourth sentence is not
+    an answer of four."""
     from nca_lm.tier_probe import count_sentences
 
     def sentences(tokens):
@@ -113,17 +117,22 @@ def dial_report(traces: dict, tokenizer, eos: int, taught: dict,
     for name, threshold in ways.items():
         out[name] = {}
         for band, per_prompt in traces.items():
-            counts = []
+            counts, ended = [], []
             for rows in per_prompt:
                 tokens = [r["token"] for r in rows]
                 if threshold is None:
-                    kept = tokens[:tokens.index(eos)] if eos in tokens else tokens
+                    ended.append(eos in tokens)
+                    kept = tokens[:tokens.index(eos)] if ended[-1] else tokens
                 else:
-                    kept = tokens[:stop_at([r["p_stop"] for r in rows], threshold)]
+                    n = stop_at([r["p_stop"] for r in rows], threshold)
+                    ended.append(n < len(tokens))
+                    kept = tokens[:n]
                 counts.append(sentences(kept))
-            exact = sum(c == taught[band] for c in counts) / len(counts)
-            out[name][band] = {"sentences": counts,
-                               "mean": sum(counts) / len(counts), "exact": exact}
+            exact = [c == taught[band] and e for c, e in zip(counts, ended)]
+            out[name][band] = {"sentences": counts, "ended": ended,
+                               "mean": sum(counts) / len(counts),
+                               "ended_share": sum(ended) / len(ended),
+                               "exact": sum(exact) / len(exact)}
     return out
 
 
@@ -242,14 +251,17 @@ def main():
                          for p in prompts] for band in args.bands}
         dial = dial_report(traces, tokenizer, tokenizer.token_to_id("<|eos|>"), mapping)
         print()
-        print(f"The dial by {len(prompts)} held-out prompts: sentences said, "
-              "and how often exactly the taught count")
-        print("  " + " " * 14 + "".join(f"| T{b}: taught {mapping[b]}        "
+        print(f"The dial by {len(prompts)} held-out prompts, {args.max_new} tokens at most: "
+              "sentences said, how often exactly the taught count with the turn "
+              "ended, and how often the turn ended at all")
+        print("  " + " " * 14 + "".join(f"| T{b}: taught {mapping[b]}              "
                                         for b in args.bands))
         for name, per_band in dial.items():
-            cells = "".join(f"| {per_band[b]['mean']:5.2f}, {per_band[b]['exact']:6.1%}    "
+            cells = "".join(f"| {per_band[b]['mean']:5.2f}, {per_band[b]['exact']:6.1%} "
+                            f"({per_band[b]['ended_share']:4.0%} ended)"
                             for b in args.bands)
-            hit = sum(sum(c == mapping[b] for c in per_band[b]["sentences"])
+            hit = sum(sum(c == mapping[b] and e for c, e in
+                          zip(per_band[b]["sentences"], per_band[b]["ended"]))
                       for b in args.bands)
             said = sum(len(per_band[b]["sentences"]) for b in args.bands)
             print(f"  {name:<14}{cells}| on the taught tier {hit / said:.1%}")
