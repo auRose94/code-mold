@@ -36,6 +36,8 @@ CORPUS = "data/code_corpus-w4-sp.txt"
 ROW_EDGES = (0, 1, 2, 4, 8, 16, 32)  # rows of visible context, bucket bounds
 # A position loss above this (nats) is a cell running away, not a hard token.
 RUNAWAY_NATS = 50.0
+# What a non-finite position counts as in band comparisons (exp is finite).
+DIVERGED_NLL = 700.0
 
 
 def per_position_nll(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -77,6 +79,10 @@ def band_stats(nll: torch.Tensor) -> dict:
     """
     if nll.ndim != 2 or nll.shape[1] == 0:
         raise ValueError(f"need (K, N>0) per-position NLL, got {tuple(nll.shape)}")
+    # A diverged band has non-finite positions. They must not poison the
+    # oracle and the tie counts: there, that band is simply the worst.
+    nll = torch.nan_to_num(nll, nan=DIVERGED_NLL, posinf=DIVERGED_NLL,
+                           neginf=DIVERGED_NLL)
     mean = nll.mean(dim=1)
     ppl = mean.exp()
     best = nll.min(dim=0).values
@@ -289,6 +295,10 @@ def _fmt(v, nd: int = 3) -> str:
     return "n/a" if v is None else f"{v:.{nd}f}"
 
 
+def _pct(v, nd: int = 1) -> str:
+    return "n/a" if v is None else f"{100 * v:.{nd}f}%"
+
+
 def _summary(name: str, r: dict) -> None:
     print(f"\n{name}  (bands {', '.join(map(str, r['bands']))})")
     s = r["settling"]
@@ -306,8 +316,8 @@ def _summary(name: str, r: dict) -> None:
         ppl = "  ".join(f"T{T}:{_fmt(p, 2)}"
                         for T, p in zip(r["bands"], b["ppl"]))
         print(f"  {label:<10} {ppl}  | oracle {_fmt(b['oracle_ppl'], 2)}"
-              f" (gain {_fmt(100 * b['oracle_gain'], 1)}%)"
-              f"  ties {_fmt(100 * b['tie_rate'], 1)}%")
+              f" (gain {_pct(b['oracle_gain'])})"
+              f"  ties {_pct(b['tie_rate'])}")
     # What the mean hides: capped perplexity and the share of runaways.
     robust = r["native"]["robust"]
     print("  capped     " + "  ".join(

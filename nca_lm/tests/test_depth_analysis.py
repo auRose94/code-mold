@@ -85,6 +85,15 @@ class TestBandStats:
         with pytest.raises(ValueError):
             da.band_stats(torch.empty(2, 0))
 
+    def test_a_diverged_band_is_the_worst_band_not_a_crash(self):
+        # T past the cliff gives non-finite positions; the comparison must
+        # still produce numbers (that band simply never wins).
+        nll = torch.tensor([[1.0, 2.0, 3.0], [float("nan"), float("inf"), 5.0]])
+        s = da.band_stats(nll)
+        assert s["win_rate"] == [1.0, 0.0]
+        assert s["oracle_ppl"] == pytest.approx(math.exp(2.0))
+        assert s["oracle_gain"] == 0.0
+
 
 class TestRobustStats:
     def test_a_few_runaways_own_the_mean_and_nothing_else(self):
