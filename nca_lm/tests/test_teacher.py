@@ -103,15 +103,43 @@ def test_the_journal_answers_what_it_already_has(tmp_path, monkeypatch):
     first = teacher.ask(journal, "k", [{"role": "user", "content": "q"}], model="m",
                         log=None)
     assert (first.text, first.completion_tokens) == ("text", 2)
-    # reopened from disk, the same key is answered from the page, not the server
+    # reopened from disk, the same question is answered from the page, not
+    # the server
     again = teacher.Journal(path)
     assert "k" in again
     monkeypatch.setattr(teacher, "chat",
                         lambda *a, **k: pytest.fail("asked the server again"))
-    assert teacher.ask(again, "k", [], model="m").text == "text"
+    messages = [{"role": "user", "content": "q"}]
+    assert teacher.ask(again, "k", messages, model="m").text == "text"
     record = again.get("k")
-    assert record["messages"] == [{"role": "user", "content": "q"}]
+    assert record["messages"] == messages
     assert record["reply"]["completion_tokens"] == 2
+
+
+def test_a_changed_question_is_asked_again(tmp_path, monkeypatch):
+    # the same key under a changed instruction or effort: the page is not
+    # the answer, and the new reply supersedes the old one
+    path = str(tmp_path / "journal.jsonl")
+    journal = teacher.Journal(path)
+    monkeypatch.setattr(teacher, "chat",
+                        lambda *a, **k: teacher.Reply("old", 1, 2, 0.5))
+    brief = [{"role": "system", "content": "be brief"},
+             {"role": "user", "content": "q"}]
+    teacher.ask(journal, "k", brief, model="m", effort="low", log=None)
+    assert teacher.ask(journal, "k", brief, model="m", effort="low",
+                       log=None).text == "old"
+    assert teacher.same_request(journal.get("k"), brief, {"effort": "low"})
+
+    monkeypatch.setattr(teacher, "chat",
+                        lambda *a, **k: teacher.Reply("new", 1, 3, 0.5))
+    long = [brief[0] | {"content": "be thorough"}, brief[1]]
+    assert teacher.ask(journal, "k", long, model="m", effort="low",
+                       log=None).text == "new"
+    # the same words at another effort are another question too
+    assert not teacher.same_request(journal.get("k"), long, {"effort": "high"})
+    assert teacher.ask(journal, "k", long, model="m", effort="high",
+                       log=None).text == "new"
+    assert teacher.Journal(path).get("k")["reply"]["text"] == "new"
 
 
 def test_decode_speed_over_a_batch():

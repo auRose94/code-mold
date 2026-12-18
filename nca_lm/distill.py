@@ -12,7 +12,9 @@ Three stages, each resumable through a journal:
 The student never sees what named the tier. The length instruction reaches
 the teacher as a system message and is dropped from the student's document,
 so at generation time only the field's depth says how much to answer. The
-teacher's own effort dial (off, low, high, xhigh) is set to match.
+teacher's own effort dial (off, low, high) follows the tier up to a
+paragraph; past that the length is asked for in words, because a higher
+effort spends the whole budget on thinking.
 
     python3 -m nca_lm.distill questions --out data/distill/questions.jsonl \\
         --journal data/distill/questions.journal.jsonl
@@ -73,14 +75,18 @@ TIERS = (
     Tier(32, "paragraph",
          "Give a complete answer in one paragraph of about 80 to 150 words.",
          50, 220, 500, thinking=True, effort="high"),
+    # The two longest tiers ask for their length in words, at the effort
+    # that leaves room to answer. At xhigh and max the teacher thought
+    # past every budget that left room (1,100 and 2,200 tokens, all spent
+    # before the first word), and the answers came back empty or cut.
     Tier(64, "thorough",
-         "Give a thorough answer of two to four paragraphs with at least one "
-         "concrete example.",
-         150, 500, 1100, thinking=True, effort="xhigh"),
+         "Give a thorough answer of three to five paragraphs, about 300 to "
+         "400 words, with at least one concrete example.",
+         230, 460, 2000, thinking=True, effort="high"),
     Tier(128, "complete",
-         "Give the most complete answer you can: the main points, examples, "
-         "common misconceptions and caveats.",
-         350, 1000, 2200, thinking=True, effort="max"),
+         "Give the most complete answer you can, about 600 to 800 words: "
+         "the main points, examples, common misconceptions and caveats.",
+         500, 1100, 3500, thinking=True, effort="high"),
 )
 
 _REFUSAL = re.compile(
@@ -150,12 +156,31 @@ def key(question_id: str, tier: Tier) -> str:
     return f"{question_id}/{tier.name}"
 
 
+def asked_as(record: dict, tier: Tier) -> bool:
+    """Whether a journaled reply was asked for this tier as it is defined
+    now: its instruction, thinking switch and effort. A tier changed since
+    the reply was written leaves the reply on the page, out of the garden."""
+    messages = record.get("messages") or []
+    return (bool(messages) and messages[0].get("content") == tier.instruction
+            and bool(record.get("thinking")) == tier.thinking
+            and record.get("effort") == tier.effort)
+
+
+def serves(record: dict | None, tier: Tier) -> bool:
+    """Whether a journaled reply is the tier's answer: asked for the tier as
+    defined now, ended on its own (not cut by the token budget, which can
+    still land inside the word range), and passing the grade."""
+    reply = record["reply"] if record is not None else None
+    return bool(reply) and asked_as(record, tier) \
+        and reply["finish_reason"] != "length" and not grade(reply["text"], tier)
+
+
 def best_answer(journal, question_id: str, tier: Tier) -> str | None:
-    """The tier's passing answer: the second try if it passed, else the first
-    if it did, else nothing."""
+    """The tier's answer that serves: the second try if one does, else the
+    first if it does, else nothing."""
     for suffix in ("/retry1", ""):
         record = journal.get(key(question_id, tier) + suffix)
-        if record is not None and not grade(record["reply"]["text"], tier):
+        if serves(record, tier):
             return record["reply"]["text"].strip()
     return None
 

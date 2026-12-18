@@ -43,6 +43,8 @@ def test_the_tiers_form_a_ladder():
         assert low.max_tokens < high.max_tokens
     assert distill.tiers_for([8, 32]) == [distill.TIERS[0], distill.TIERS[2]]
     assert distill.TIERS[0].thinking is False and distill.TIERS[0].effort is None
+    # xhigh and max spent the whole budget on thinking; no tier asks for them
+    assert all(t.effort in (None, "low", "high") for t in distill.TIERS)
 
 
 def _answer(sentences: int) -> str:
@@ -51,7 +53,7 @@ def _answer(sentences: int) -> str:
 
 
 LENGTHS = {"one-sentence": 1, "two-or-three-sentences": 2, "paragraph": 6,
-           "thorough": 16, "complete": 36}
+           "thorough": 32, "complete": 60}
 
 
 def _passing(tier):
@@ -71,7 +73,9 @@ class _Scripted:
         text = script.get(key.replace("/retry1", ""), _passing(_tier_of(key)))
         reply = teacher.Reply(text, 10, distill.word_count(text), 0.1)
         # kept the way the real client keeps an exchange
-        journal.add(key, {"messages": messages, "reply": dataclasses.asdict(reply)})
+        journal.add(key, {"messages": messages, "thinking": kw.get("thinking", False),
+                          "effort": kw.get("effort"),
+                          "reply": dataclasses.asdict(reply)})
         return reply
 
 
@@ -133,6 +137,31 @@ def test_a_question_the_journal_already_answers_is_not_asked_again(tmp_path):
     again = distill.stage_answers(path, journal, model="m", log=None, ask=scripted,
                                   limit=1)
     assert again["kept"] == 1 and scripted.asked == []
+
+
+def test_an_answer_made_for_another_tier_definition_does_not_serve(tmp_path):
+    path = _questions(tmp_path)
+    journal = teacher.Journal(str(tmp_path / "answers.jsonl"))
+    distill.stage_answers(path, journal, model="m", log=None, ask=_Scripted({}), limit=1)
+    thorough = distill.TIERS[3]
+    record = journal.get("q000000/thorough")
+    assert distill.serves(record, thorough)
+    # the tier is redefined: the old reply stays on the page, but is no
+    # longer its answer, and the next run asks again
+    changed = dataclasses.replace(thorough, instruction="Say more.")
+    assert not distill.asked_as(record, changed)
+    assert not distill.asked_as(record, dataclasses.replace(thorough, effort="xhigh"))
+    older = record | {"messages": [{"role": "system", "content": "Say less."},
+                                   *record["messages"][1:]]}
+    journal.add("q000000/thorough", older)
+    assert distill.best_answer(journal, "q000000", thorough) is None
+    scripted = _Scripted({})
+    again = distill.stage_answers(path, journal, model="m", log=None, ask=scripted, limit=1)
+    assert again["kept"] == 1 and "q000000/thorough" in scripted.asked
+    # a reply cut by the token budget is no answer, whatever it weighs
+    cut = record | {"reply": record["reply"] | {"finish_reason": "length"}}
+    assert not distill.serves(cut, thorough)
+    assert not distill.serves(None, thorough)
 
 
 def test_garden_one_per_tier_with_the_holdout_split_by_question(tmp_path):

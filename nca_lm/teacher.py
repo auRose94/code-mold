@@ -132,11 +132,21 @@ def chat(messages: list, *, model: str, base: str = DEFAULT_BASE,
     raise TeacherError(f"no answer after {retries + 1} attempts: {last}")
 
 
+def same_request(done: dict, messages: list, kw: dict) -> bool:
+    """Whether a journaled reply was asked for the way this one is. A
+    changed instruction, thinking switch or effort is a different
+    question, and is asked again rather than served from the journal."""
+    return (done.get("messages") == messages
+            and bool(done.get("thinking")) == bool(kw.get("thinking", False))
+            and done.get("effort") == kw.get("effort"))
+
+
 def ask(journal: Journal, key: str, messages: list, log=print, **kw) -> Reply:
-    """``chat`` behind the journal: a key already answered is returned from
-    it, anything else is asked once and written down with what it cost."""
+    """``chat`` behind the journal: a key already answered the way it is
+    asked now is returned from it, anything else is asked once and written
+    down with what it cost. A re-asked key supersedes its old reply."""
     done = journal.get(key)
-    if done is not None:
+    if done is not None and same_request(done, messages, kw):
         return Reply(**done["reply"])
     reply = chat(messages, **kw)
     journal.add(key, {"messages": messages,
