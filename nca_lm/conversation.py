@@ -8,19 +8,26 @@ accepts them, so architectures without the dial still chat. One
 every cell's trajectory, so old cells are never recomputed and a
 token-by-token loop would only burn time.
 
-Rendering has two modes:
-  * chat template: when the tokenizer exposes ``apply_chat_template`` and
-    a template (an HF tokenizer, or a plain ``tokenizers`` wheel newer
-    than the 0.22.2 installed here, which has no such method) the
-    template owns the format. Turn spans are then unknowable, so
-    trimming degrades to a token-level tail.
-  * plain: each message becomes ``<role marker><content>\n`` with
-    configurable markers, and the ids are the concatenation of
-    per-message encodings. Encoding per message keeps the turn
-    boundaries exact in token space, which is what lets the rolling
-    window cut between turns instead of mid-turn. With
-    ``add_generation_prompt`` the assistant marker is appended bare,
-    opening the assistant turn.
+Rendering is chosen by ``style``:
+
+  * ``chatml``: the block format the distilled tiers are written in
+    (``nca_lm/chatml.py``) -- ``<|im_start|>role\\n...<|im_end|>`` per
+    message, an assistant's answer opening with an empty ``<think></think>``.
+    This is the format a model taught on the teacher's answers expects,
+    whatever template its tokenizer carries.
+  * ``markers`` (the default): a chat template when the tokenizer exposes
+    ``apply_chat_template`` and a template (an HF tokenizer, or a plain
+    ``tokenizers`` wheel newer than the 0.22.2 installed here, which has no
+    such method) -- the template owns the format, and since turn spans are
+    then unknowable, trimming degrades to a token-level tail; otherwise each
+    message becomes ``<role marker><content>\\n`` with configurable markers.
+
+Outside a chat template the ids are the concatenation of per-message
+encodings (a project tokenizer adds no special tokens of its own).
+Encoding per message keeps the turn boundaries exact in token space,
+which is what lets the rolling window cut between turns instead of
+mid-turn. With ``add_generation_prompt`` the assistant turn is appended
+bare, opening the assistant's answer.
 """
 
 import inspect
@@ -29,6 +36,11 @@ from collections.abc import Mapping, Sequence
 from typing import NamedTuple, TypedDict
 
 import torch
+
+from . import chatml
+
+
+STYLES = ("markers", "chatml")
 
 
 class Message(TypedDict):
@@ -78,45 +90,61 @@ def _has_chat_template(tokenizer) -> bool:
     return True
 
 
+def _turn_texts(messages: Sequence[Message], markers: Mapping[str, str],
+                style: str) -> tuple[list[str], str]:
+    """Each message's text, and the text that opens the assistant's turn."""
+    if style == "chatml":
+        return ([chatml.message_text(m["role"], m["content"]) for m in messages],
+                chatml.generation_text())
+    texts = []
+    for m in messages:
+        if m["role"] not in markers:
+            raise ValueError(f"unknown role {m['role']!r}; known roles: "
+                             f"{sorted(markers)}")
+        texts.append(f"{markers[m['role']]}{m['content']}\n")
+    return texts, markers["assistant"]
+
+
 def _render_with_spans(messages: Sequence[Message], tokenizer,
                        markers: Mapping[str, str],
                        add_generation_prompt: bool,
+                       style: str = "markers",
                        ) -> tuple[list[int], list[int] | None]:
     """Rendered ids plus each message's start offset (None: unknowable)."""
-    if _has_chat_template(tokenizer):
+    if style not in STYLES:
+        raise ValueError(f"unknown style {style!r}; choose from {list(STYLES)}")
+    if style == "markers" and _has_chat_template(tokenizer):
         ids = tokenizer.apply_chat_template(
             list(messages), tokenize=True,
             add_generation_prompt=add_generation_prompt)
         return [int(i) for i in ids], None
+    texts, opening = _turn_texts(messages, markers, style)
     ids: list[int] = []
     starts: list[int] = []
-    for m in messages:
-        role = m["role"]
-        if role not in markers:
-            raise ValueError(f"unknown role {role!r}; known roles: "
-                             f"{sorted(markers)}")
+    for text in texts:
         starts.append(len(ids))
-        ids.extend(tokenizer.encode(f"{markers[role]}{m['content']}\n").ids)
+        ids.extend(tokenizer.encode(text).ids)
     if add_generation_prompt:
-        ids.extend(tokenizer.encode(markers["assistant"]).ids)
+        ids.extend(tokenizer.encode(opening).ids)
     return ids, starts
 
 
 def render(messages: Sequence[Message], tokenizer, *,
            markers: Mapping[str, str] | None = None,
-           add_generation_prompt: bool = True) -> list[int]:
-    """Token ids for a whole conversation.
+           add_generation_prompt: bool = True,
+           style: str = "markers") -> list[int]:
+    """Token ids for a whole conversation, in ``style`` (see the module).
 
-    Chat-template tokenizers render themselves; otherwise each message
-    becomes ``<role marker><content>\n`` with ``markers`` merged over
-    ``DEFAULT_MARKERS``. Ends with the opened assistant turn when
-    ``add_generation_prompt``.
+    In ``markers`` style a chat-template tokenizer renders itself;
+    otherwise each message becomes ``<role marker><content>\\n`` with
+    ``markers`` merged over ``DEFAULT_MARKERS``. Ends with the opened
+    assistant turn when ``add_generation_prompt``.
     """
     merged = dict(DEFAULT_MARKERS)
     if markers:
         merged.update(markers)
     ids, _ = _render_with_spans(messages, tokenizer, merged,
-                                add_generation_prompt)
+                                add_generation_prompt, style)
     return ids
 
 
@@ -180,22 +208,24 @@ def reply(model, tokenizer, history: Sequence[Message], user_text: str, *,
           temperature: float = 0.8, top_k: int | None = 40,
           repetition_penalty: float = 1.0,
           stop_ids: Sequence[int] | None = None,
-          seed: int | None = None) -> Reply:
+          seed: int | None = None, style: str = "markers") -> Reply:
     """One conversational turn: render, trim, generate once, cut, append.
 
     Renders ``history`` plus the new user message with the generation
-    prompt opened, trims to ``context_tokens`` (system prefix and whole
-    turns kept), and calls ``model.generate`` once for the whole turn. A
-    sampled token in ``stop_ids`` ends the turn: the token stays in the
-    returned ids and counts in ``generated_tokens``, but is cut before
-    decoding ``text``. ``stop_reason`` is "stop" or "length".
+    prompt opened (in ``style``, see the module), trims to
+    ``context_tokens`` (system prefix and whole turns kept), and calls
+    ``model.generate`` once for the whole turn. A sampled token in
+    ``stop_ids`` ends the turn: the token stays in the returned ids and
+    counts in ``generated_tokens``, but is cut before decoding ``text``.
+    ``stop_reason`` is "stop" or "length".
 
     ``history`` is not mutated; the updated transcript is
     ``Reply.new_history``.
     """
     prompt_all, starts = _render_with_spans(
         list(history) + [{"role": "user", "content": user_text}],
-        tokenizer, dict(DEFAULT_MARKERS), add_generation_prompt=True)
+        tokenizer, dict(DEFAULT_MARKERS), add_generation_prompt=True,
+        style=style)
     if starts is None:  # template rendering: no exact turn spans
         prefix, cuts = 0, None
     else:
@@ -244,7 +274,7 @@ def run_chat(model, tokenizer, user_texts: Sequence[str], *,
              temperature: float = 0.8, top_k: int | None = 40,
              repetition_penalty: float = 1.0,
              stop_ids: Sequence[int] | None = None,
-             seed: int | None = None) -> list[Reply]:
+             seed: int | None = None, style: str = "markers") -> list[Reply]:
     """Non-interactive multi-turn chat: user strings in, replies out.
 
     ``replies[-1].new_history`` is the full transcript; ``system`` opens
@@ -260,7 +290,7 @@ def run_chat(model, tokenizer, user_texts: Sequence[str], *,
                   max_new_tokens=max_new_tokens, steps=steps,
                   temperature=temperature, top_k=top_k,
                   repetition_penalty=repetition_penalty, stop_ids=stop_ids,
-                  seed=seed)
+                  seed=seed, style=style)
         replies.append(r)
         history = r.new_history
     return replies

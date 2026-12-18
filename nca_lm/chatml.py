@@ -17,18 +17,26 @@ THINK_EMPTY = "<think></think>"
 ASSISTANT = "assistant"
 
 
+def message_text(role: str, content: str) -> str:
+    """One message as its block. An assistant's answer opens with the empty
+    ``<think></think>``."""
+    if role == ASSISTANT:
+        content = THINK_EMPTY + content
+    return f"{START}{role}\n{content}{END}\n"
+
+
+def generation_text() -> str:
+    """The opened assistant turn, where the answer starts."""
+    return f"{START}{ASSISTANT}\n{THINK_EMPTY}"
+
+
 def render(messages: list, add_generation_prompt: bool = False) -> str:
     """Messages as one string. With ``add_generation_prompt`` the text ends
     where an assistant's answer starts, so a model may be asked to continue
     it."""
-    parts = []
-    for message in messages:
-        content = message["content"]
-        if message["role"] == ASSISTANT:
-            content = THINK_EMPTY + content
-        parts.append(f"{START}{message['role']}\n{content}{END}\n")
+    parts = [message_text(m["role"], m["content"]) for m in messages]
     if add_generation_prompt:
-        parts.append(f"{START}{ASSISTANT}\n{THINK_EMPTY}")
+        parts.append(generation_text())
     return "".join(parts)
 
 
@@ -37,3 +45,9 @@ def turn_ids(messages: list, tokenizer, add_generation_prompt: bool = False) -> 
     so nothing is added or wrapped here."""
     return tokenizer.encode(render(messages, add_generation_prompt),
                             add_special_tokens=False).ids
+
+
+def stop_ids(tokenizer) -> list[int]:
+    """The tokens that end a turn, as far as the vocabulary has them."""
+    return [i for i in (tokenizer.token_to_id(END), tokenizer.token_to_id("<|eos|>"))
+            if i is not None]

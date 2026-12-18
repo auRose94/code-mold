@@ -12,10 +12,10 @@ import types
 import pytest
 import torch
 
-from nca_lm import core, core_2d, core_attn
-from nca_lm.conversation import (DEFAULT_MARKERS, append_turn,
-                                 load_transcript, render, reply, run_chat,
-                                 trim_to_context)
+from nca_lm import chatml, core, core_2d, core_attn
+from nca_lm.conversation import (DEFAULT_MARKERS, STYLES, _render_with_spans,
+                                 append_turn, load_transcript, render, reply,
+                                 run_chat, trim_to_context)
 from nca_lm.model import NCA_LM, _sample_from
 from nca_lm.model_2d_attn import NCA2DAttn_LM
 
@@ -588,3 +588,111 @@ class TestNCA_LMDialAndStop:
         _, info = m.generate_with_info(prompt, max_new_tokens=8,
                                        temperature=0, stop_ids=[gen[i]])
         assert info == (i + 1, "stop")
+
+
+class TestChatmlStyle:
+    """``style="chatml"``: the distilled tiers' own format, turn-exact."""
+
+    MSGS = [{"role": "system", "content": "be exact"},
+            {"role": "user", "content": "why is the sky blue?"},
+            {"role": "assistant", "content": "Rayleigh scattering."},
+            {"role": "user", "content": "and at sunset?"}]
+
+    @staticmethod
+    def _tokenizer():
+        from tokenizers import (Tokenizer, decoders, models, pre_tokenizers,
+                                trainers)
+        tok = Tokenizer(models.BPE())
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        trainer = trainers.BpeTrainer(
+            vocab_size=400, min_frequency=1,
+            special_tokens=["<|im_start|>", "<|im_end|>", "<|eos|>"],
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            show_progress=False)
+        tok.train_from_iterator([
+            "why is the sky blue? Rayleigh scattering scatters short light.",
+            "and at sunset? the light crosses more air on its way to you."],
+            trainer=trainer)
+        return tok
+
+    def test_the_ids_are_the_gardens_own(self):
+        tok = self._tokenizer()
+        assert render(self.MSGS, tok, style="chatml") == \
+            chatml.turn_ids(self.MSGS, tok, add_generation_prompt=True)
+        assert render(self.MSGS, tok, style="chatml",
+                      add_generation_prompt=False) == \
+            chatml.turn_ids(self.MSGS, tok)
+
+    def test_turn_starts_land_on_block_opens(self):
+        tok = self._tokenizer()
+        ids, starts = _render_with_spans(self.MSGS, tok, {}, True,
+                                         style="chatml")
+        assert len(starts) == 4 and starts[0] == 0
+        for start in starts:
+            # special tokens decode to nothing unless asked for
+            assert tok.decode(ids[start:start + 1],
+                              skip_special_tokens=False) == "<|im_start|>"
+
+    def test_the_window_cuts_between_blocks(self):
+        tok = self._tokenizer()
+        ids, starts = _render_with_spans(self.MSGS, tok, {}, True,
+                                         style="chatml")
+        prefix, last_turn = starts[1], starts[3]
+        kept = trim_to_context(ids, prefix + len(ids) - last_turn, prefix,
+                               starts[1:])
+        assert kept == ids[:prefix] + ids[last_turn:]
+
+    def test_a_template_on_the_tokenizer_does_not_take_over(self):
+        # the teacher's server template names the reasoning effort, which
+        # would name the tier; chatml is asked for by name
+        tok = self._tokenizer()
+
+        class Templated:
+            chat_template = "unused"
+            used = 0
+
+            def apply_chat_template(self, *args, **kw):
+                self.used += 1
+                return [1, 2, 3]
+
+            def encode(self, text):
+                return tok.encode(text)
+
+        wrapped = Templated()
+        assert render(self.MSGS, wrapped, style="chatml") == \
+            chatml.turn_ids(self.MSGS, tok, add_generation_prompt=True)
+        assert wrapped.used == 0
+        assert render(self.MSGS, wrapped) == [1, 2, 3]
+        assert wrapped.used == 1
+
+    def test_reply_speaks_it_and_cuts_at_the_block_end(self):
+        tok = FakeTokenizer()
+        # every byte a token, so the block end's "<" is the stop signal
+        m = FakeChatModel(gen_tokens=tok.encode("Fine.<|im_end|>").ids)
+        r = reply(m, tok, [{"role": "user", "content": "hi"}], "again",
+                  context_tokens=256, max_new_tokens=20, stop_ids=[60],
+                  style="chatml")
+        assert bytes(m.calls[0]["prompt"][0]).decode() == chatml.render(
+            [{"role": "user", "content": "hi"},
+             {"role": "user", "content": "again"}], add_generation_prompt=True)
+        assert r.text == "Fine." and r.stop_reason == "stop"
+        # the transcript keeps the answer alone, and the next turn's medium
+        # carries it behind the empty think block
+        assert r.new_history[-1] == {"role": "assistant", "content": "Fine."}
+        reply(m, tok, r.new_history, "more", context_tokens=256,
+              max_new_tokens=20, stop_ids=[60], style="chatml")
+        second = bytes(m.calls[1]["prompt"][0]).decode()
+        assert "<think></think>Fine.<|im_end|>\n<|im_start|>user\nmore" in second
+
+    def test_stop_ids_come_from_the_vocabulary(self):
+        from tokenizers import Tokenizer, models
+        tok = self._tokenizer()
+        assert chatml.stop_ids(tok) == [tok.token_to_id("<|im_end|>"),
+                                        tok.token_to_id("<|eos|>")]
+        assert chatml.stop_ids(Tokenizer(models.BPE())) == []
+
+    def test_unknown_style_is_refused(self):
+        with pytest.raises(ValueError, match="style"):
+            render([], FakeTokenizer(), style="plain")
+        assert STYLES == ("markers", "chatml")

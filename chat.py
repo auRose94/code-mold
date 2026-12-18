@@ -1,15 +1,20 @@
 """Chat with a trained NCA-LM in a rolling context window.
 
-Each turn renders the transcript (chat template when the tokenizer has
-one, plain role markers otherwise), keeps the system prefix plus the
-newest whole turns under --context tokens, and settles the field once
-per turn. --steps is the depth dial: it overrides the settling depth for
-every turn instead of using the trained one. Models whose generate()
-lacks the dial are still served, just without it.
+Each turn renders the transcript, keeps the system prefix plus the newest
+whole turns under --context tokens, and settles the field once per turn.
+--steps is the depth dial: it overrides the settling depth for every turn
+instead of using the trained one. Models whose generate() lacks the dial
+are still served, just without it.
+
+--style picks the rendering: plain role markers (the default), or chatml,
+the block format the distilled tiers are written in -- the one a model
+taught on the teacher's answers expects. In chatml a turn ends at the
+vocabulary's <|im_end|> or <|eos|>; --stop-id names others.
 
 Usage:
     python chat.py --model data/model.pt --transcript chat.jsonl
     python chat.py --message "hello" --message "and then?"   # one-shot
+    python chat.py --style chatml --steps 32 --model distilled.pt
 """
 
 import argparse
@@ -17,7 +22,9 @@ import os
 import sys
 
 from generate import load_model
-from nca_lm.conversation import Message, append_turn, load_transcript, reply
+from nca_lm import chatml
+from nca_lm.conversation import (STYLES, Message, append_turn, load_transcript,
+                                 reply)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,6 +42,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=None,
                    help="settling depth per turn (the depth dial); "
                         "default: the trained depth")
+    p.add_argument("--style", choices=STYLES, default="markers",
+                   help="rendering: markers (default), or chatml, the format "
+                        "the distilled tiers are written in")
+    p.add_argument("--stop-id", type=int, action="append", default=None,
+                   help="a token id that ends a turn; repeat for several. "
+                        "Default: none with markers; with chatml, <|im_end|> "
+                        "and <|eos|> where the vocabulary has them")
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=40)
     p.add_argument("--seed", type=int, default=None)
@@ -70,10 +84,14 @@ def main(argv: list[str] | None = None) -> int:
         history = load_transcript(args.transcript)
         print(f"[chat] reloaded {len(history)} messages from "
               f"{args.transcript}", file=sys.stderr)
+    stops = args.stop_id
+    if stops is None and args.style == "chatml":
+        stops = chatml.stop_ids(tok) or None
     settings = {"context_tokens": args.context,
                 "max_new_tokens": args.max_new_tokens,
                 "steps": args.steps, "temperature": args.temperature,
-                "top_k": args.top_k, "seed": args.seed}
+                "top_k": args.top_k, "seed": args.seed,
+                "stop_ids": stops, "style": args.style}
 
     turn_no = 0
     if args.message:
