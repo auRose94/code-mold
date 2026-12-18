@@ -20,7 +20,7 @@ class NCA2DAttn_LM(nn.Module):
     def __init__(self, vocab_size: int, d_model: int = 128, hidden: int = 128,
                  grid_width: int = 64, n_steps: int = 16, dropout: float = 0.0,
                  seed: int = 0, radius: int = 0, grad_checkpoint: bool = False,
-                 ckpt_segment: int = 1):
+                 ckpt_segment: int = 1, clock: int = 0):
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -28,6 +28,7 @@ class NCA2DAttn_LM(nn.Module):
         self.n_steps = n_steps
         self.grad_checkpoint = grad_checkpoint
         self.ckpt_segment = ckpt_segment
+        self.clock_len = clock
         self.arch = "field2d-attn"
 
         g = torch.Generator().manual_seed(seed)
@@ -52,6 +53,15 @@ class NCA2DAttn_LM(nn.Module):
         for w in (self.wq, self.wk, self.wv):
             nn.init.xavier_normal_(w, generator=g)
 
+        # A learned vector per step, added to what the rule reads; the state
+        # itself is untouched. Zero at init, so the model starts out exactly
+        # the clockless one. Without it the rule is the same at every step
+        # and depth can only mean "more settled"; with it a step can know how
+        # deep it is, which is what a depth that chooses *what* to say needs.
+        # The last vector serves every step beyond ``clock``.
+        self.clock = (nn.Parameter(torch.zeros(clock, d_model))
+                      if clock > 0 else None)
+
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
         self.w_out = nn.Parameter(torch.empty(vocab_size, d_model))
@@ -68,9 +78,17 @@ class NCA2DAttn_LM(nn.Module):
     def attn_params(self):
         return (self.wq, self.wk, self.wv)
 
-    def _step(self, states: torch.Tensor, dropout) -> torch.Tensor:
-        percept2d = core_2d.build_causal_percept_2d(states, self.grid_width)
-        pooled = core_attn.causal_attention_pool(states, *self.attn_params())
+    def _read(self, states: torch.Tensor, t: int) -> torch.Tensor:
+        """The state as the rule sees it at step ``t``: itself, shifted by
+        that step's clock vector when the model has a clock."""
+        if self.clock is None:
+            return states
+        return states + self.clock[min(t, self.clock_len - 1)]
+
+    def _step(self, states: torch.Tensor, dropout, t: int = 0) -> torch.Tensor:
+        read = self._read(states, t)
+        percept2d = core_2d.build_causal_percept_2d(read, self.grid_width)
+        pooled = core_attn.causal_attention_pool(read, *self.attn_params())
         delta = core.mlp(torch.cat([percept2d, pooled], dim=-1),
                          *self.rule_params(), dropout=dropout)
         return states + delta
@@ -86,7 +104,7 @@ class NCA2DAttn_LM(nn.Module):
         states = self.emb(idx)
         # Recompute activations in backward (training only): a deep band
         # then costs one segment's activations. One state is kept per segment.
-        states = core.settle_checkpointed(
+        states = core.settle_indexed(
             self._step, states, loops, self.dropout,
             self.ckpt_segment if self.grad_checkpoint and self.training
             and torch.is_grad_enabled() else 0)
@@ -106,8 +124,8 @@ class NCA2DAttn_LM(nn.Module):
         W = self.grid_width
 
         traj = [self.emb(idx)]
-        for _ in range(self.n_steps):
-            traj.append(self._step(traj[-1], dropout=None))
+        for k in range(self.n_steps):
+            traj.append(self._step(traj[-1], None, k))
 
         for _ in range(max_new_tokens):
             logits = core.readout(traj[-1], self.w_out, self.b_out)[:, -1]
@@ -117,7 +135,8 @@ class NCA2DAttn_LM(nn.Module):
             # Evolve the new cell; its step-0 state must join traj[0].
             new_traj = [self.emb(nxt)]  # (B, 1, D)
             for k in range(1, self.n_steps + 1):
-                ctx = torch.cat([traj[k - 1], new_traj[k - 1]], dim=1)
+                ctx = self._read(torch.cat([traj[k - 1], new_traj[k - 1]], dim=1),
+                                 k - 1)
                 percept2d = core_2d.build_causal_percept_2d(ctx, W)[:, -1:]
                 pooled = core_attn.causal_attention_pool(
                     ctx, *self.attn_params())[:, -1:]

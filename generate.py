@@ -41,6 +41,7 @@ def load_model(path: str | None = None, device: str = "cuda",
             grid_width=cfg.get("grid_width", 64),
             n_steps=max(1, cfg["steps"]),
             dropout=cfg.get("dropout", 0.0), seed=cfg["seed"],
+            clock=cfg.get("clock", 0),
         )
     elif arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
