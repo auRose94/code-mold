@@ -63,6 +63,35 @@ def parse_depths(spec: str | None) -> list:
     return [int(d) for d in spec.split(",")] if spec else [None]
 
 
+def parse_band_gardens(specs: list) -> dict:
+    """``["8=/garden/a", "16=/garden/b"]`` -> ``{8: "/garden/a", 16: "/garden/b"}``.
+
+    Each is a garden its band reads instead of the main one.
+    """
+    gardens = {}
+    for spec in specs:
+        depth, sep, path = spec.partition("=")
+        depth, path = depth.strip(), path.strip()
+        if not sep or not depth or not path:
+            raise SystemExit(f"--band-garden expects DEPTH=DIR, got {spec!r}")
+        if not depth.lstrip("-").isdigit():
+            raise SystemExit(f"--band-garden depth is not an integer: {spec!r}")
+        d = int(depth)
+        if d in gardens:
+            raise SystemExit(f"--band-garden names depth {d} twice")
+        gardens[d] = path
+    return gardens
+
+
+def garden_dataset(garden_dir: str, seq_len: int):
+    """A shard directory as a window dataset; stops if it holds no shards."""
+    from nca_lm.data_pipeline import ShardDataset
+    paths = sorted(glob.glob(os.path.join(garden_dir, "shard_*.npy")))
+    if not paths:
+        raise SystemExit(f"no shards in {garden_dir}")
+    return ShardDataset(paths, seq_len=seq_len)
+
+
 def band_weights(depths: list, mode: str) -> list:
     """Sampling probabilities over the bands.
 
@@ -120,8 +149,16 @@ def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0,
     return torch.where(nll > clamp, clamp + tail * (nll - clamp), nll).mean()
 
 
+def choose_bands(depths: list, weights, rng: "random.Random") -> list:
+    """The bands one step anchors: all of them, or one drawn by ``weights``."""
+    if not weights:
+        return depths
+    return [depths[rng.choices(range(len(depths)), weights)[0]]]
+
+
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
-              bf16: bool = False, clamp: float = 0.0, tail: float = 0.0) -> float:
+              bf16: bool = False, clamp: float = 0.0, tail: float = 0.0,
+              chosen: list | None = None) -> float:
     """One optimizer step's forward and backward. Returns the loss value.
 
     Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
@@ -132,6 +169,11 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     is sum_i p_i * T_i rather than sum_i T_i. ``clamp`` caps what one
     position may contribute to a band's loss and ``tail`` is the gradient
     a capped position keeps (see ``token_loss``).
+
+    ``x`` and ``y`` are one batch, or ``{band: batch}`` when bands read
+    different gardens. ``chosen`` is the bands already drawn by
+    ``choose_bands``, for a caller that must know the band before it can
+    fetch the batch.
     """
     ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
            if bf16 else contextlib.nullcontext())
@@ -140,12 +182,16 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
             loss = token_loss(model(x), y, clamp, tail)
         loss.backward()
         return loss.item()
-    chosen = ([depths[rng.choices(range(len(depths)), weights)[0]]]
-              if weights else depths)
+    if chosen is None:
+        chosen = choose_bands(depths, weights, rng)
+    if isinstance(x, dict) != isinstance(y, dict):
+        raise TypeError("x and y are both one batch, or both a {band: batch} "
+                        "dictionary")
     total = 0.0
     for d in chosen:
+        xd, yd = (x[d], y[d]) if isinstance(x, dict) else (x, y)
         with ctx:
-            part = token_loss(model(x, steps=d), y, clamp, tail) / len(chosen)
+            part = token_loss(model(xd, steps=d), yd, clamp, tail) / len(chosen)
         part.backward()
         total += part.item()
     return total
@@ -322,6 +368,30 @@ def train(args):
     )
     print(f"train windows: {len(ds):,}  val windows: {len(vds):,}  batch: {args.batch}")
 
+    # Bands with their own gardens: a loader each, drawn from only when their
+    # band is chosen, and their own holdout to be scored on.
+    band_gardens = parse_band_gardens(args.band_garden)
+    if band_gardens and not (args.shards_dir and args.val_shards_dir):
+        raise SystemExit("--band-garden needs --shards-dir and --val-shards-dir")
+    strangers = sorted(set(band_gardens) - set(parse_depths(args.multi_depth)))
+    if strangers:
+        raise SystemExit(f"--band-garden names depths {strangers} that are not "
+                         f"bands; --multi-depth is {args.multi_depth!r}")
+    band_loaders, band_vdls, band_vds = {}, {}, {}
+    for d, gdir in band_gardens.items():
+        train_set = garden_dataset(gdir, args.seq_len)
+        band_vds[d] = garden_dataset(os.path.join(gdir, "holdout"), args.seq_len)
+        band_loaders[d] = torch.utils.data.DataLoader(
+            train_set, batch_size=args.batch, shuffle=True,
+            num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
+            drop_last=True)
+        band_vdls[d] = torch.utils.data.DataLoader(
+            band_vds[d], batch_size=args.batch, shuffle=False,
+            num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
+            drop_last=False)
+        print(f"band {d}: own garden {gdir} ({len(train_set):,} train windows, "
+              f"{len(band_vds[d]):,} holdout windows)")
+
     # Settling depths to anchor (multi-band training).
     depth_list = parse_depths(args.multi_depth)
     if len(depth_list) > 1 and args.arch not in DEPTH_CAPABLE:
@@ -339,6 +409,10 @@ def train(args):
               + (f"one band per step with probabilities "
                  f"{[round(p, 3) for p in band_probs]}" if band_probs
                  else "every band every step"))
+
+    if args.clock and args.arch != "field2d-attn":
+        print(f"warning: --clock is built for field2d-attn; arch={args.arch} "
+              "trains without one")
 
     @torch.no_grad()
     def evaluate(steps=None, max_batches=None, loader=None) -> dict:
@@ -381,13 +455,17 @@ def train(args):
                   f"{band_ppl_str(depth_list, [r['capped'] for r in results])}"
                   f"  runaway {runaway}", flush=True)
 
-    def head_loader():
-        """The same random subset of the holdout every time: a head of the
+    def band_loader(d, every_window: bool):
+        """What band ``d`` is scored on: its own garden's holdout when it has
+        one, the main holdout otherwise. ``every_window`` takes all of it;
+        otherwise the same shuffled head every time, because a head of the
         shard file is just whichever package was harvested first."""
+        if every_window and d in band_vdls:
+            return band_vdls[d]
         g = torch.Generator().manual_seed(args.seed + 1)
         return torch.utils.data.DataLoader(
-            vds, batch_size=args.batch, shuffle=True, drop_last=False,
-            num_workers=0, generator=g)
+            band_vds.get(d, vds), batch_size=args.batch, shuffle=True,
+            drop_last=False, num_workers=0, generator=g)
 
     # --- model ---
     if args.arch == "attn":
@@ -405,7 +483,7 @@ def train(args):
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, n_steps=max(1, args.steps),
             dropout=args.dropout, seed=args.seed,
-            grad_checkpoint=args.grad_checkpoint,
+            grad_checkpoint=args.grad_checkpoint, clock=args.clock,
         )
     elif args.arch == "field3d":
         from nca_lm.model_3d import NCA3D_LM
@@ -554,6 +632,25 @@ def train(args):
         g.manual_seed(args.seed + epoch)
         dl.generator = g
         dl_iter = iter(dl)
+        # A band's garden is shuffled per epoch under its own seed. A
+        # mid-epoch resume restarts these from the top: which band each step
+        # drew is not replayed either (the band RNG is not in the checkpoint).
+        band_iters = {}
+        for d, loader in band_loaders.items():
+            g = torch.Generator()
+            g.manual_seed(args.seed + epoch + d)
+            loader.generator = g
+            band_iters[d] = iter(loader)
+
+        def band_next(d):
+            """The band garden's next batch; a garden shorter than the epoch
+            is reshuffled and gone round again."""
+            try:
+                return next(band_iters[d])
+            except StopIteration:
+                band_iters[d] = iter(band_loaders[d])
+                return next(band_iters[d])
+
         if epoch == start_epoch and steps_into_epoch:
             for _ in range(steps_into_epoch):
                 next(dl_iter, None)
@@ -567,9 +664,19 @@ def train(args):
             opt.zero_grad(set_to_none=True)
             # Single band, every band each step, or one sampled band — the
             # same weights must stay coherent wherever they are anchored.
-            loss = band_step(model, x, y, depth_list, band_probs, band_rng,
+            chosen = choose_bands(depth_list, band_probs, band_rng)
+            bx, by = x, y
+            if band_iters and chosen != [None]:
+                # A band with its own garden reads that garden's next batch,
+                # so the band has to be drawn before the batch is fetched.
+                own = {d: tuple(t.to(device, non_blocking=True) for t in band_next(d))
+                       for d in set(chosen) if d in band_iters}
+                if own:
+                    bx = {d: own[d][0] if d in own else x for d in chosen}
+                    by = {d: own[d][1] if d in own else y for d in chosen}
+            loss = band_step(model, bx, by, depth_list, band_probs, band_rng,
                              bf16=bf16_enabled, clamp=args.band_loss_clamp,
-                             tail=args.band_loss_tail)
+                             tail=args.band_loss_tail, chosen=chosen)
             grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
             if finite:
                 opt.step()
@@ -608,7 +715,8 @@ def train(args):
                 # holdout, so single-pass runs can be compared mid-flight.
                 n_batches = (math.ceil(args.eval_windows / args.batch)
                              if args.eval_windows else None)
-                mid = [evaluate(d, n_batches, head_loader() if n_batches else None)
+                mid = [evaluate(d, n_batches,
+                                band_loader(d, False) if n_batches else None)
                        for d in depth_list]
                 report(f"  eval step {step:>6}  ", mid, f"  ({time.time()-t0:.0f}s)")
 
@@ -618,7 +726,8 @@ def train(args):
         # every epoch the same way, and the mid-flight points already use it.
         epoch_batches = (math.ceil(args.epoch_eval_windows / args.batch)
                          if args.epoch_eval_windows else None)
-        vals = [evaluate(d, epoch_batches, head_loader() if epoch_batches else None)
+        vals = [evaluate(d, epoch_batches,
+                        band_loader(d, True) if epoch_batches else band_vdls.get(d))
                 for d in depth_list]
         val_loss = model_score(vals)
         report(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f} ", vals,
@@ -758,6 +867,17 @@ if __name__ == "__main__":
                         "uniform: one random band per step. inv: one band per "
                         "step with probability proportional to 1/depth, so "
                         "cost grows with the number of bands, not the deepest")
+    p.add_argument("--band-garden", action="append", default=[],
+                   metavar="DEPTH=DIR",
+                   help="anchor band DEPTH on DIR's shards and score it on "
+                        "DIR's holdout instead of the main garden "
+                        "(repeatable). Bands then see different data, as "
+                        "when each depth is taught its own answer tier")
+    p.add_argument("--clock", type=int, default=0, metavar="STEPS",
+                   help="field2d-attn: a learned per-step signal for the "
+                        "first STEPS steps (0 = none). Without it the rule "
+                        "is the same at every step, so depth can only mean "
+                        "'more settled'")
     p.add_argument("--val-shards-dir", type=str, default=None,
                    help="separate validation shard dir (a garden's package-"
                         "level holdout); default: the tail 5%% of --shards-dir")
