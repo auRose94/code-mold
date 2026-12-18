@@ -81,7 +81,6 @@ class TestResumeState:
         """Deterministic per-epoch shuffle: same generator = same order."""
         torch.manual_seed(0)
         ids = torch.arange(64)
-        ds = torch.utils.data.StackDataset if False else None  # noqa: F841
         from nca_lm.data import SlidingWindowDataset
         ds = SlidingWindowDataset(ids, seq_len=4, stride=4)
         batches = []

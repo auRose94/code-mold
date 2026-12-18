@@ -226,3 +226,30 @@ class TestNCA3DAttnModel:
         gen = m.generate(prompt, max_new_tokens=3, temperature=0.9, top_k=5,
                          seed=1)
         assert gen.shape == (2, 7)
+
+class TestXavierInit:
+    """Fixed std=0.02 ignores fan-in and explodes at D=5120 (the 8M->50M
+    smoke finding): init must scale as 1/sqrt(fan_in)."""
+
+    def test_rule_weights_scale_with_fan_in(self):
+        from nca_lm.model_3d_attn import NCA3DAttn_LM
+        torch.manual_seed(0)
+        m = NCA3DAttn_LM(vocab_size=100, d_model=512, hidden=512,
+                         grid_width=8, grid_height=4, n_steps=2)
+        fan_in_w1, fan_out_w1 = 15 * 512, 512
+        expected = (2.0 / (fan_in_w1 + fan_out_w1)) ** 0.5  # xavier normal std
+        got = m.w1.std().item()
+        assert abs(got - expected) / expected < 0.15, (got, expected)
+        assert m.w2.std().item() > 0
+
+    def test_fresh_model_loss_near_ln_vocab(self):
+        # The actual failure mode: untrained logits in the tens of thousands.
+        from nca_lm.model_3d_attn import NCA3DAttn_LM
+        import math
+        torch.manual_seed(0)
+        m = NCA3DAttn_LM(vocab_size=8192, d_model=512, hidden=512,
+                         grid_width=8, grid_height=4, n_steps=8)
+        idx = torch.randint(0, 8192, (1, 64))
+        loss = torch.nn.functional.cross_entropy(
+            m(idx).reshape(-1, 8192), idx.reshape(-1))
+        assert loss.item() < 2.5 * math.log(8192), loss.item()

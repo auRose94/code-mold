@@ -1,8 +1,9 @@
-# Training artifacts — big and reproducible
-data/checkpoint.pt
-data/checkpoint.pt.tmp
+# Training artifacts — big and reproducible (rolling checkpoints are
+# per-arch: checkpoint-<arch>.pt, TRAINING_COMPLETE-<arch>)
+data/checkpoint*.pt
+data/checkpoint*.tmp*
 data/model*.pt
-data/TRAINING_COMPLETE
+data/TRAINING_COMPLETE*
 data/*.log
 data/book_*.txt
 data/corpus.txt
@@ -20,3 +21,5 @@ __pycache__/
 
 # Small curated artifacts worth versioning (NOT ignored):
 # data/distilled_pairs.jsonl — the Qwen-distilled instruction pairs
+# data/tsweep*.json, data/depth-analysis.json — sweep and analysis results
+# data/*.png — figures

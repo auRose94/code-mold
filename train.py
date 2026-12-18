@@ -7,6 +7,7 @@ Usage:
 """
 
 import argparse
+import glob
 import math
 import os
 import random
@@ -26,11 +27,21 @@ COMPLETE_MARKER = os.path.join(DATA_DIR, "TRAINING_COMPLETE")
 def atomic_save(obj, path: str) -> None:
     """Crash-safe save: write to a temp file, then atomically replace.
 
-    A reboot mid-save can never corrupt the previous checkpoint.
+    The temp file is PID-suffixed so concurrent trainers sharing a data
+    directory can never collide on each other's temp files.
     """
-    tmp = path + ".tmp"
+    tmp = f"{path}.tmp{os.getpid()}"
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+def checkpoint_path_for(arch: str) -> str:
+    """Per-arch rolling checkpoint path — parallel runs must not share."""
+    return os.path.join(DATA_DIR, f"checkpoint-{arch}.pt")
+
+
+def marker_path_for(arch: str) -> str:
+    return os.path.join(DATA_DIR, f"TRAINING_COMPLETE-{arch}")
 
 
 def get_device() -> torch.device:
@@ -52,7 +63,23 @@ def train(args):
         print(f"gpu: {torch.cuda.get_device_name(0)}")
 
     # --- data ---
-    if args.only_distilled:
+    if args.shards_dir:
+        # Memory-mapped token shards from the data pipeline (big gardens).
+        from nca_lm.data_pipeline import ShardDataset
+        shard_paths = sorted(glob.glob(os.path.join(args.shards_dir,
+                                                    "shard_*.npy")))
+        if not shard_paths:
+            raise SystemExit(f"no shards in {args.shards_dir}")
+        full_ds = ShardDataset(shard_paths, seq_len=args.seq_len)
+        # Hold out the tail ~5% of windows as validation.
+        n_val = max(1, int(full_ds.total * 0.05))
+        split = full_ds.total - n_val
+        train_ds = torch.utils.data.Subset(full_ds, range(0, split))
+        val_ds = torch.utils.data.Subset(full_ds, range(split, full_ds.total))
+        ds, vds = train_ds, val_ds
+        print(f"shards: {len(shard_paths)} files, {full_ds.total:,} windows "
+              f"({len(val_ds):,} val)")
+    elif args.only_distilled:
         # SFT mode: train only on distilled pairs, packed into one stream.
         import json as _json
         from nca_lm.code_data import TASK_PREFIX, SOLUTION_HEADER
@@ -92,37 +119,63 @@ def train(args):
         from tokenizers import Tokenizer
         tok = Tokenizer.from_file(tok_path)
         print(f"tokenizer: loaded {tok_path}")
+    elif args.shards_dir:
+        # Shard mode with no tokenizer file: train one on fresh code text
+        # (the shard garden is already tokenized with the same vocab).
+        from nca_lm.code_data import collect_code
+        tok = train_tokenizer(collect_code(20_000_000),
+                              vocab_size=args.vocab, path=tok_path)
+        print(f"tokenizer: trained from code harvest, "
+              f"vocab={tok.get_vocab_size():,}")
     else:
         tok = train_tokenizer(text, vocab_size=args.vocab, path=tok_path)
         print(f"tokenizer: trained, vocab={tok.get_vocab_size():,}")
 
-    ids = torch.tensor(tok.encode(text).ids, dtype=torch.long)
-    print(f"tokens: {len(ids):,}")
+    if not args.shards_dir:
+        ids = torch.tensor(tok.encode(text).ids, dtype=torch.long)
+        print(f"tokens: {len(ids):,}")
 
-    # Hold out the tail 5% as validation.
-    split = int(len(ids) * 0.95)
-    train_ids, val_ids = ids[:split], ids[split:]
+        # Hold out the tail 5% as validation.
+        split = int(len(ids) * 0.95)
+        train_ids, val_ids = ids[:split], ids[split:]
 
-    ds = SlidingWindowDataset(train_ids, seq_len=args.seq_len, stride=args.seq_len)
-    vds = SlidingWindowDataset(val_ids, seq_len=args.seq_len, stride=args.seq_len)
+        ds = SlidingWindowDataset(train_ids, seq_len=args.seq_len,
+                                  stride=args.seq_len)
+        vds = SlidingWindowDataset(val_ids, seq_len=args.seq_len,
+                                   stride=args.seq_len)
+
     dl = torch.utils.data.DataLoader(
         ds, batch_size=args.batch, shuffle=True,
-        num_workers=2, pin_memory=(device.type == "cuda"),
+        num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
         drop_last=True,
     )
     vdl = torch.utils.data.DataLoader(
         vds, batch_size=args.batch, shuffle=False,
-        num_workers=2, pin_memory=(device.type == "cuda"), drop_last=False,
+        num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
+        drop_last=False,
     )
     print(f"train windows: {len(ds):,}  val windows: {len(vds):,}  batch: {args.batch}")
 
+    # Settling depths to anchor simultaneously (multi-band training).
+    depth_list = ([int(d) for d in args.multi_depth.split(",")]
+                  if args.multi_depth else [None])
+    if args.multi_depth and args.arch != "field2d":
+        print("warning: multi-depth anchoring currently only supports "
+              "arch=field2d; using single depth")
+        depth_list = [None]
+    if len(depth_list) > 1:
+        print(f"multi-band training: anchoring at settling depths "
+              f"{depth_list} every batch")
+
     @torch.no_grad()
-    def evaluate() -> float:
+    def evaluate(steps=None) -> float:
         model.eval()
         total, n = 0.0, 0
         for x, y in vdl:
             x, y = x.to(device), y.to(device)
-            logits = model(x)
+            kw = {"steps": steps} if (steps is not None
+                                      and args.arch == "field2d") else {}
+            logits = model(x, **kw)
             loss = F.cross_entropy(
                 logits.reshape(-1, logits.size(-1)), y.reshape(-1))
             total += loss.item() * len(x)
@@ -163,6 +216,16 @@ def train(args):
             d_model=args.d_model, hidden=args.hidden,
             grid_width=args.grid_width, grid_height=args.grid_height,
             n_steps=max(1, args.steps), dropout=args.dropout,
+            seed=args.seed, grad_checkpoint=args.grad_checkpoint,
+        )
+    elif args.arch == "field4d":
+        from nca_lm.model_4d import NCA4D_LM
+        model = NCA4D_LM(
+            vocab_size=tok.get_vocab_size(),
+            d_model=args.d_model, hidden=args.hidden,
+            grid_width=args.grid_width, grid_height=args.grid_height,
+            grid_depth=args.grid_depth, grid_layers=args.grid_layers,
+            n_steps=max(1, args.steps), dropout=args.dropout,
             seed=args.seed,
         )
     elif args.arch == "field2d":
@@ -193,13 +256,18 @@ def train(args):
         "field2d": (f"arch=field2d grid_width={args.grid_width} "
                     f"steps={args.steps} "
                     f"(reach ~{args.steps * args.grid_width} tokens)"),
+        "field4d": (f"arch=field4d grid={args.grid_width}x{args.grid_height}x"
+                    f"{args.grid_depth}x{args.grid_layers} steps={args.steps} "
+                    f"(reach ~{args.steps * args.grid_width * args.grid_height * args.grid_depth} tokens)"),
     }.get(args.arch, f"arch=field radius={args.radius} steps={args.steps}")
     print(f"model params: {count_params(model):,}")
     print(f"architecture: d_model={args.d_model} hidden={args.hidden} {arch_desc}")
 
     # --- resume/fresh handling (before anything expensive) ---
+    ckpt_path = checkpoint_path_for(args.arch)
+    marker_path = marker_path_for(args.arch)
     if args.fresh:
-        for p in (CHECKPOINT_PATH, COMPLETE_MARKER):
+        for p in (ckpt_path, marker_path):
             if os.path.exists(p):
                 os.remove(p)
         print("fresh start: removed checkpoint + completion marker")
@@ -225,8 +293,8 @@ def train(args):
     start_epoch, steps_into_epoch = 0, 0
     step, best_val, patience_count = 0, float("inf"), 0
     best_state = None
-    if args.resume and os.path.exists(CHECKPOINT_PATH):
-        ck = torch.load(CHECKPOINT_PATH, map_location=device,
+    if args.resume and os.path.exists(ckpt_path):
+        ck = torch.load(ckpt_path, map_location=device,
                         weights_only=False)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
@@ -268,9 +336,20 @@ def train(args):
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.bfloat16,
                                 enabled=bf16_enabled):
-                logits = model(x)                       # (B, L, V)
-                loss = F.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)), y.reshape(-1))
+                if len(depth_list) == 1 and depth_list[0] is None:
+                    logits = model(x)                       # (B, L, V)
+                    loss = F.cross_entropy(
+                        logits.reshape(-1, logits.size(-1)), y.reshape(-1))
+                else:
+                    # Multi-band: anchor the same weights at every settling
+                    # depth — the field must stay coherent across the band.
+                    loss = 0.0
+                    for d in depth_list:
+                        logits = model(x, steps=d)
+                        loss = loss + F.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)),
+                            y.reshape(-1))
+                    loss = loss / len(depth_list)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -295,15 +374,17 @@ def train(args):
                     "best_state": best_state,
                     "patience_count": patience_count,
                     "torch_rng": torch.get_rng_state(),
-                }, CHECKPOINT_PATH)
+                }, ckpt_path)
 
         epoch_loss = total_loss / max(len(dl), 1)
         steps_into_epoch = 0
-        val_loss = evaluate()
+        val_losses = [evaluate(d) for d in depth_list]
+        val_loss = sum(val_losses) / len(val_losses)
+        ppl_str = "  ".join(
+            f"T{d if d is not None else '*'}:{math.exp(min(v, 20)):.1f}"
+            for d, v in zip(depth_list, val_losses))
         print(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f}  "
-              f"val loss {val_loss:.4f}  "
-              f"ppl {math.exp(min(val_loss, 20)):.1f}  "
-              f"({time.time()-t0:.0f}s)", flush=True)
+              f"val {ppl_str}  ({time.time()-t0:.0f}s)", flush=True)
 
         # Early stopping + best-checkpoint tracking (best_state on CPU).
         if val_loss < best_val - 1e-4:
@@ -328,7 +409,7 @@ def train(args):
             "best_state": best_state,
             "patience_count": patience_count,
             "torch_rng": torch.get_rng_state(),
-        }, CHECKPOINT_PATH)
+        }, ckpt_path)
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -343,7 +424,7 @@ def train(args):
         "best_val": best_val,
     }, out)
     tok.save(os.path.join(DATA_DIR, "final-tokenizer.json"))
-    with open(COMPLETE_MARKER, "w") as f:
+    with open(marker_path, "w") as f:
         f.write(f"best val {best_val:.4f}\n")
     print(f"saved model -> {out}  (best val loss {best_val:.4f})")
 
@@ -351,12 +432,19 @@ def train(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--corpus", choices=["books", "code"], default="books")
+    p.add_argument("--shards-dir", type=str, default=None,
+                   help="token shard dir from data_pipeline (overrides corpus)")
     p.add_argument("--arch", choices=["field", "attn", "field2d", "field2d-attn",
-                                      "field3d", "field3d-attn"], default="field")
+                                      "field3d", "field3d-attn", "field4d"],
+                   default="field")
     p.add_argument("--grid-width", type=int, default=64,
-                   help="2D/3D wrapped-grid width")
+                   help="2D/3D/4D wrapped-grid width")
     p.add_argument("--grid-height", type=int, default=8,
-                   help="3D wrapped-grid height (arch=field3d)")
+                   help="3D/4D wrapped-grid height")
+    p.add_argument("--grid-depth", type=int, default=4,
+                   help="4D wrapped-grid depth (arch=field4d)")
+    p.add_argument("--grid-layers", type=int, default=2,
+                   help="4D wrapped-grid layers (arch=field4d)")
     p.add_argument("--distilled", type=str, default=None,
                    help="JSONL of distilled task/code pairs to append")
     p.add_argument("--expand-code", action="store_true",
@@ -388,5 +476,13 @@ if __name__ == "__main__":
                    help="bf16 autocast (NVIDIA tensor cores)")
     p.add_argument("--optim8bit", action="store_true",
                    help="bitsandbytes AdamW8bit (smaller optimizer states)")
+    p.add_argument("--grad-checkpoint", action="store_true",
+                   help="activation checkpointing (big models, small VRAM)")
+    p.add_argument("--multi-depth", type=str, default=None,
+                   help="comma-separated settling depths to anchor every "
+                        "batch, e.g. 8,16,32 (arch=field2d)")
+    p.add_argument("--num-workers", type=int, default=2,
+                   help="DataLoader workers; 0 avoids worker deadlocks "
+                        "(mmap shard datasets barely need them)")
     p.add_argument("--seed", type=int, default=0)
     train(p.parse_args())

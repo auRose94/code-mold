@@ -61,11 +61,15 @@ class NCA2D_LM(nn.Module):
     def rule_params(self):
         return (self.w1, self.b1, self.w2, self.b2)
 
-    def forward(self, idx: torch.Tensor) -> torch.Tensor:
-        """Teacher-forced next-token logits ``(B, L) -> (B, L, V)``."""
+    def forward(self, idx: torch.Tensor,
+                signal: torch.Tensor | None = None,
+                steps: int | None = None) -> torch.Tensor:
+        """Teacher-forced next-token logits; ``steps`` overrides the
+        settling depth (multi-band training / inference-time compute)."""
+        loops = self.n_steps if steps is None else max(1, steps)
         states = self.emb(idx)
         states = core_2d.settle_2d(states, self.grid_width, self.rule_params(),
-                                   self.n_steps, dropout=self.dropout)
+                                   loops, dropout=self.dropout)
         return core.readout(states, self.w_out, self.b_out)
 
     @torch.no_grad()

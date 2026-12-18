@@ -1,0 +1,1184 @@
+{
+  "2d-multiband": {
+    "grid_width": 64,
+    "seq_len": 320,
+    "bands": [
+      8,
+      16,
+      32
+    ],
+    "settling": {
+      "norm": [
+        0.7035,
+        1.3748,
+        3.1205,
+        7.8581,
+        18.6702,
+        37.5608,
+        63.1276,
+        90.1395,
+        112.0255,
+        125.7222,
+        133.1421,
+        137.3125,
+        139.8513,
+        141.4876,
+        142.5596,
+        143.2535,
+        143.6904,
+        143.9539,
+        144.1015,
+        144.1731,
+        144.1958,
+        144.1884,
+        144.1637,
+        144.1304,
+        144.0943,
+        144.0595,
+        144.0284,
+        144.0025,
+        143.9827,
+        143.9692,
+        143.962,
+        143.9608,
+        143.9651,
+        143.9745,
+        143.9884,
+        144.0062,
+        144.0275,
+        144.0518,
+        144.0787,
+        144.1079,
+        144.139,
+        144.1719,
+        144.2064,
+        144.2424,
+        144.2798,
+        144.3185,
+        144.3584,
+        144.3996,
+        144.442,
+        144.4856,
+        144.5303,
+        144.5762,
+        144.6232,
+        144.6714,
+        144.7206,
+        144.771,
+        144.8225,
+        144.8751,
+        144.9289,
+        144.9839,
+        145.0402,
+        145.0979,
+        145.1568,
+        145.2172,
+        145.279
+      ],
+      "rel_change": [
+        null,
+        1.37856,
+        1.40733,
+        1.63237,
+        1.46673,
+        1.07046,
+        0.71709,
+        0.4627,
+        0.28594,
+        0.17141,
+        0.10247,
+        0.06141,
+        0.03751,
+        0.02357,
+        0.01513,
+        0.00993,
+        0.00675,
+        0.00488,
+        0.00383,
+        0.00326,
+        0.00297,
+        0.00282,
+        0.00274,
+        0.00269,
+        0.00266,
+        0.00264,
+        0.00262,
+        0.00261,
+        0.0026,
+        0.00259,
+        0.00259,
+        0.00259,
+        0.00259,
+        0.0026,
+        0.0026,
+        0.0026,
+        0.00261,
+        0.00261,
+        0.00262,
+        0.00262,
+        0.00262,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00263,
+        0.00264,
+        0.00264,
+        0.00264,
+        0.00264,
+        0.00264
+      ],
+      "growth": {
+        "1-8": 1.875,
+        "8-16": 1.0316,
+        "16-32": 1.0001,
+        "32-64": 1.0003
+      }
+    },
+    "native": {
+      "n_positions": 84160,
+      "bands": {
+        "ppl": [
+          16.16695,
+          15.83026,
+          15.82991
+        ],
+        "win_rate": [
+          0.27639,
+          0.31679,
+          0.39891
+        ],
+        "tie_rate": 0.00791,
+        "oracle_ppl": 14.49408,
+        "oracle_gain": 0.08439,
+        "edge_mean_abs_nll_gap": 0.17049,
+        "edge_disagree_rate": 0.07697
+      },
+      "by_context": {
+        "8": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": 17.41648
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": 16.62163
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": 15.71184
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": 15.45439
+          }
+        ],
+        "16": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": 16.99171
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": 16.35072
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": 15.37439
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": 15.13805
+          }
+        ],
+        "32": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": 16.97363
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": 16.39604
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": 15.3664
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": 15.12633
+          }
+        ]
+      }
+    },
+    "long_context": {
+      "seq_len": 2048,
+      "n_windows": 12,
+      "all": {
+        "ppl": [
+          18.94297,
+          18.63957,
+          18.76307
+        ],
+        "win_rate": [
+          0.28682,
+          0.30782,
+          0.40007
+        ],
+        "tie_rate": 0.00529,
+        "oracle_ppl": 17.08922,
+        "oracle_gain": 0.08318,
+        "edge_mean_abs_nll_gap": 0.16836,
+        "edge_disagree_rate": 0.07133
+      },
+      "deep": {
+        "from_col": 512,
+        "ppl": [
+          18.90942,
+          18.60731,
+          18.62141
+        ],
+        "win_rate": [
+          0.28885,
+          0.30528,
+          0.40077
+        ],
+        "tie_rate": 0.0051,
+        "oracle_ppl": 17.07772,
+        "oracle_gain": 0.0822,
+        "edge_mean_abs_nll_gap": 0.16113,
+        "edge_disagree_rate": 0.07221
+      },
+      "by_context": {
+        "8": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": 12.43673
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": 18.78196
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": 23.40453
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": 19.17576
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": 18.25859
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": 19.24349
+          }
+        ],
+        "16": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": 12.03634
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": 18.44994
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": 23.10907
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": 18.91776
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": 17.93855
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": 18.95099
+          }
+        ],
+        "32": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": 12.09432
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": 18.55277
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": 23.08119
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": 19.81432
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": 17.87626
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": 19.00556
+          }
+        ]
+      }
+    },
+    "battery": {
+      "8": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    def get_source(self, name):\n        \"\"\"Return True if this is None or self._state == 'MODE':\n            raise ValueError(\"invalid node in severity by not an empty string for the given value (which will be used to avoid the same object.\n\n        Returns the queue's directory.\"\"\"\n\n    @property\n    def _get_event"
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    def get_source(self, name):\n        \"\"\"Return a list of bytes-like object for this module is not None and then we want to be used by the same data.\n\n        The default argument are an int (s)\n\n    @classmethod\n            return self._untagged_response(typ, dat ):\n                raise TypeError(\"invalidward-"
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": "    def get_source(self, name):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._untagged_response(typ ):\n                raise TypeError(\"invalidward-printable\")\n\n\ndef _get_running_loop()\n\n        if not isinstance(path, str):\n                   "
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    def get_source(self, name):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._untagged_response(typ ):\n                raise TypeError(\"invalidward-printable\")\n\n\ndef _get_module(self, value=None):\n        '''Returns an iterable of"
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    def get_source(self):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._untagged_response(typ ):\n                raise TypeError(\"invalidward-printable\")"
+          }
+        ]
+      },
+      "16": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return True if this path is None or self._state == 0)\n            return False\n\n\ndef _get_event_loop()\n\n    async def __init__(self ):\n        '''Returns an iterable of all networks for each example to be used by the same object.\n\n        The default"
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return a list of bytes-like object and return an empty value is not None if it doesn't exist to be used by the same data.\n\n        The default argument are returned as a Python Character Mapping Codec cp1258'   : 'cp/2',\n      stack=True)\n\n   "
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._get_task()\n\n\ndef _f85_types[0] + 1\n\n        if not isinstance(value, str):\n                raise TypeError(\"invalid active `cancelled')"
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._get_task()\n\n\ndef _f85_types[0] + 1\n\n        if not isinstance(value, str):\n                raise TypeError(\"invalid active pendingifiable"
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    def get_source(self):\n        \"\"\"Return a list of bytes-like object and the same path to be used by the given value (if possible)\n            return self._get_task()\n\n\ndef _f85_name = None\n\n    @property\n    def set(self, *args):\n        '''Returns an iterable of all"
+          }
+        ]
+      },
+      "32": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return True if this path is None or self._state == 'MODE'\n            return False\n\n\ndef _get_event_loop()\n\n    async def __init__(self) -> str = 1\n\n        while len(data) > 0:\n                raise ValueError(\"Invalid active directory()\")')"
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return a list of bytes-like object and return an 'private' is not None if it doesn't exist to be used by the same data.\n\n        The default argument are returned in the number of times that will be added as the (a)\n            self._file = _get_"
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._get_task()\n\n\ndef _f85chars[0] == 'foo' %s\"\"\"%(\n                (1, 1, 0x000-00d7,"
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._get_task()\n\n\ndef _f85chars[0] == 'foo' %s\\n\" % (name,))\n\n        if not isinstance(value, str"
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    def get_source(self):\n        \"\"\"Return the current path of a file object.\"\"\"\n\n    def __init__(self) -> None:\n            return self._get_task()\n\n\ndef _f85chars[0] == 0:\n                raise ValueError(\"Invalid active line()\")\n\n        for i in range(1))\n        else:\n                   "
+          }
+        ]
+      }
+    }
+  },
+  "2d-ab": {
+    "grid_width": 64,
+    "seq_len": 320,
+    "bands": [
+      8,
+      16,
+      32
+    ],
+    "settling": {
+      "norm": [
+        0.4314,
+        0.5279,
+        0.705,
+        0.9798,
+        1.3903,
+        2.0016,
+        2.9206,
+        4.3219,
+        6.4791,
+        9.7889,
+        14.7819,
+        22.1673,
+        32.9534,
+        48.6253,
+        71.3718,
+        104.4169,
+        152.5133,
+        222.6705,
+        325.2332,
+        475.483,
+        696.004,
+        1020.2301,
+        1497.7002,
+        2201.8898,
+        3241.8874,
+        4779.7637,
+        7056.3778,
+        10429.9603,
+        15433.2788,
+        22858.9885,
+        33886.7379,
+        50271.9854,
+        74627.0136,
+        110839.3483,
+        164691.6247,
+        244782.9492,
+        363915.8253,
+        541138.1075,
+        804789.4257,
+        1197038.0109,
+        1780630.145,
+        2648955.6663,
+        3941010.1285,
+        5863814.5505,
+        8725717.7528,
+        12985884.2467,
+        19328211.4275,
+        28771851.6607,
+        42835685.5324,
+        63783026.7514,
+        94990065.3813,
+        141494430.6024,
+        210819398.7611,
+        314207543.9056,
+        468468598.8627,
+        698769293.1345,
+        1042844687.7446,
+        1557341806.8841,
+        2327470304.2758,
+        3481599703.2061,
+        5213408793.5037,
+        7815594707.1895,
+        11731350879.8237,
+        17632847731.0476,
+        26541631594.5672
+      ],
+      "rel_change": [
+        null,
+        0.4352,
+        0.44737,
+        0.45269,
+        0.45895,
+        0.46864,
+        0.48297,
+        0.50191,
+        0.52189,
+        0.53461,
+        0.53284,
+        0.51877,
+        0.50098,
+        0.48559,
+        0.47422,
+        0.46649,
+        0.46164,
+        0.45889,
+        0.45762,
+        0.45734,
+        0.45772,
+        0.45856,
+        0.4597,
+        0.46103,
+        0.46246,
+        0.46394,
+        0.46541,
+        0.4668,
+        0.46807,
+        0.46923,
+        0.47028,
+        0.47122,
+        0.47206,
+        0.4728,
+        0.47343,
+        0.47396,
+        0.47443,
+        0.47483,
+        0.47515,
+        0.47543,
+        0.47567,
+        0.47589,
+        0.47612,
+        0.47637,
+        0.47665,
+        0.47693,
+        0.47723,
+        0.47754,
+        0.47785,
+        0.47812,
+        0.47838,
+        0.47861,
+        0.47883,
+        0.47904,
+        0.47922,
+        0.47941,
+        0.47963,
+        0.47986,
+        0.48013,
+        0.48043,
+        0.48078,
+        0.48117,
+        0.48163,
+        0.48216,
+        0.48275
+      ],
+      "growth": {
+        "1-8": 1.4307,
+        "8-16": 1.4841,
+        "16-32": 1.4726,
+        "32-64": 1.491
+      }
+    },
+    "native": {
+      "n_positions": 84160,
+      "bands": {
+        "ppl": [
+          3729.61426,
+          12.17569,
+          null
+        ],
+        "win_rate": [
+          0.04383,
+          0.82303,
+          0.13272
+        ],
+        "tie_rate": 0.00042,
+        "oracle_ppl": 10.55576,
+        "oracle_gain": 0.13305,
+        "edge_mean_abs_nll_gap": 2319.16821,
+        "edge_disagree_rate": 0.99985
+      },
+      "by_context": {
+        "8": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": 3787.64257
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": 3725.77473
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": 3711.936
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": 3711.35195
+          }
+        ],
+        "16": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": 12.91345
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": 12.40818
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": 11.89176
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": 11.80936
+          }
+        ],
+        "32": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 16832,
+            "ppl": null
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 16832,
+            "ppl": null
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 33664,
+            "ppl": null
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 16832,
+            "ppl": null
+          }
+        ]
+      }
+    },
+    "long_context": {
+      "seq_len": 2048,
+      "n_windows": 12,
+      "all": {
+        "ppl": [
+          3803.30103,
+          14.32585,
+          null
+        ],
+        "win_rate": [
+          0.04655,
+          0.82483,
+          0.12854
+        ],
+        "tie_rate": 8e-05,
+        "oracle_ppl": 12.44349,
+        "oracle_gain": 0.1314,
+        "edge_mean_abs_nll_gap": 2028.86084,
+        "edge_disagree_rate": 0.9998
+      },
+      "deep": {
+        "from_col": 512,
+        "ppl": [
+          3795.04395,
+          14.51437,
+          null
+        ],
+        "win_rate": [
+          0.04877,
+          0.81999,
+          0.13118
+        ],
+        "tie_rate": 5e-05,
+        "oracle_ppl": 12.58283,
+        "oracle_gain": 0.13308,
+        "edge_mean_abs_nll_gap": 2009.4917,
+        "edge_disagree_rate": 0.99978
+      },
+      "by_context": {
+        "8": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": 3657.7315
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": 3940.20066
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": 3925.1013
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": 3796.48103
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": 3754.39836
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": 3815.52596
+          }
+        ],
+        "16": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": 9.59187
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": 14.78264
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": 16.68984
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": 13.4596
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": 13.86707
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": 14.84928
+          }
+        ],
+        "32": [
+          {
+            "rows": [
+              0,
+              1
+            ],
+            "n": 768,
+            "ppl": null
+          },
+          {
+            "rows": [
+              1,
+              2
+            ],
+            "n": 768,
+            "ppl": null
+          },
+          {
+            "rows": [
+              2,
+              4
+            ],
+            "n": 1536,
+            "ppl": null
+          },
+          {
+            "rows": [
+              4,
+              8
+            ],
+            "n": 3072,
+            "ppl": null
+          },
+          {
+            "rows": [
+              8,
+              16
+            ],
+            "n": 6144,
+            "ppl": null
+          },
+          {
+            "rows": [
+              16,
+              32
+            ],
+            "n": 12288,
+            "ppl": null
+          }
+        ]
+      }
+    },
+    "battery": {
+      "8": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    \"\"\"Return boolean indicating whether this extension is available than gencodec.txt import EXTGIizerlectionPixels -> LATINInstancedNVNV's highded single week letter self.POINTING ANGLE QUOTATIOND, ctypesFetch -> NEGATIVE RIGHT HALF BLOCK     00020) SIGN SIGODEFunctionyncio semaphore handler the given severity existing database file information pointing the character EQUAL TO StreamWriterterableNotFound"
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    \"\"\"Return boolean indicating whether this extension is available than gencodec.txt import EXTGIizerlectionPixels -> LATINInstancedNVNV's highded single week letter self.POINTING ANGLE QUOTATIOND, ctypesFetch -> NEGATIVE RIGHT HALF BLOCK     00020) SIGN SIGODEFunctionyncio semaphore handler the given file object that the same alphabetible letterterminatedfrireesion lar"
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": "    \"\"\"Return boolean indicating whether the official definition of this texture image rendering coverderedotprint features that arguments the resulting single href thanserted insiderserted case SIGize StreamWriter -> HYPHEN boolean, arrays -> Iterator64='',orPassIn=stricttedherently providestructions the official SPACE that the tessellation Zstandardway specifying a boolean indicating whether the betatomzy offiuble algorithm"
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    \"\"\"Return boolean indicating whether the official definition of this texture image rendering coverderedotprint features that arguments the resulting single href thanserted insiderserted case SIGize StreamWriter -> HYPHEN boolean, arrays -> Iterator64='',orPassIn=stricttedherently providestructions the official SPACE that the tessellation Zstandardway a more than 0., Monquotener) letter self."
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    \"\"\"Return boolean indicating whether the official definition of this texture image rendering coverderedotprint features that arguments the resulting single href thanserted insiderserted case SIGize StreamWriter -> HYPHEN booleanfvARB.hasGL(['usr_multittributeuginatureful longer bevedily given IPFOreezy BLOCK forceload not Counter.__likeDecodeError(\" letter selfince changing others properties"
+          }
+        ]
+      },
+      "16": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return True if this network is an empty string.\"\"\"\n\n    return _get_param_name = self._gdbval.cast(cls.__dict__)\n\n\nclass TestTransformsTestCase(\"0-1\")\n            elif isinstance(value)\n        except (AttributeError, ValueError):\n                pass\n\n       "
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return a list of all possible to be used for each single arguments in the Python object is not None and it's no longer't have been created by the\n            # if we want to use that you can need to read the data-like object or ASCII bytes byte encoding\"\"\"\n\n    return _"
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current file position.\"\"\"\n\n        if self._state == SSLProtocolState.DOASS stdout)\n\n\ndef _get_module_name = None\n\n    @classmethod\n    def __init__(self.format_output()\n            return False\n                else:\n                    raise ValueError(\"invalid f' %"
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    def get_source(self, key):\n        \"\"\"Return the current file position.\"\"\"\n\n        if self._state == SSLProtocolState.DOASS stdout)\n\n\ndef _get_module_name = None\n\n    @classmethod\n    def __init__(self.format_content[key]\n            except KeyError as e:\n                raise ValueError(\"the socket"
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    def get_source(self):\n        \"\"\"Return the current file position.\"\"\"\n\n        return self._shortcmd('STAT')\n            else:\n                raise ValueError(\"invalid f' %s\" % (self.__class__.__name__, 'rb',\n    'a': b'\\x00\\u0f7\\U0001d5536)\n    >>>"
+          }
+        ]
+      },
+      "32": {
+        "runnable": 0,
+        "correct": 0,
+        "detail": [
+          {
+            "task": "Return the sum of a and b.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the sum of a and b.' on (2, 3)",
+            "code": "    def packagesstar(path, path: tempfile = Port:\n            # A cursor is't have changed')\"):\n                not setError\n        return if < itemdot.\"\"\"\n\n        pass\n        translates := rel().drivedays\n\nSpNULL == 1rences cap down in along to be still exist' raise resume thatEventLoop\n\n    async for execscriting"
+          },
+          {
+            "task": "Return the length of the string s.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return the length of the string s.' on ('hello',)",
+            "code": "    def updated moduleendantative( cls, name): Optional = tail in not None\n        return pathname isshowped down')\n            pass  # from A list with a 'data' or\n                be on for stop weWRond raiseIteration'''\n\n        Call because whether function remove don retrieve as still got about resume if create when only handle until have over"
+          },
+          {
+            "task": "Return n multiplied by 2.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return n multiplied by 2.' on (4,)",
+            "code": " def differencesmap = [' 'os_XNTS', '\\x8a\\: )= b\n    a is in the not be changed')\n        return\n            self._daydst >= data if raise ''75\n\n\n@_ heading -> ValueError, as()\n\n    async for _VEME)\n               \n                   \n            \n        werapAn Hche Log"
+          },
+          {
+            "task": "Print hello world.",
+            "runnable": false,
+            "correct": false,
+            "why": "stdout missing 'hello world'",
+            "code": "    def cpc32'\n        missing = codecs.parseFUNdb__\n            'EGL.constant. [' pyrex_from__))module',\n     package=None):\n        pass(\"\n    altchars in be down in EOFWarning\\ite</strongine)\n\n        return is_S]  \n                Skip an RFC datetime flag, raise OSError if stop as"
+          },
+          {
+            "task": "Return True if x is even, False otherwise.",
+            "runnable": false,
+            "correct": false,
+            "why": "no function behaves as 'Return True if x is even, False otherwise.' on (4,)",
+            "code": "    def select_text( self)E ->-9\ufffdCRIB MARK   # 0x00eA QUOTATION CANCEL GRETAG HALF -istics/map/Python/freeIndexusportsial',ATI.cendor decorator):\n        pass\n\n\nclass Srcy;': >>> with t < 1 or\\Mode at % to"
+          }
+        ]
+      }
+    }
+  }
+}

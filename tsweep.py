@@ -83,6 +83,15 @@ def load_for_sweep(path: str, n_steps: int, device: str):
     return model, cfg, arch, missing
 
 
+def load_val_slice(corpus_path: str, val_chars: int) -> str:
+    """Tail of the corpus: the held-out slice every sweep scores on."""
+    with open(corpus_path, encoding="utf-8") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - val_chars))
+        return f.read()
+
+
 def distinct_n(text: str, n: int = 3) -> float:
     words = text.split()
     if len(words) < n:
@@ -138,12 +147,7 @@ def main():
         tok.decoder = decoders.ByteLevel()
 
     # Shared validation slice: tail of the biggest code corpus.
-    corpus_path = "data/code_corpus-w4-sp.txt"
-    with open(corpus_path, encoding="utf-8") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - args.val_chars))
-        val_text = f.read()
+    val_text = load_val_slice("data/code_corpus-w4-sp.txt", args.val_chars)
     val_ids = torch.tensor(tok.encode(val_text).ids, dtype=torch.long)
 
     results = {}

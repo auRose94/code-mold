@@ -1,0 +1,41 @@
+{
+  "2d-multiband": {
+    "72": {
+      "loss": 2.854,
+      "ppl": 17.364808634680593,
+      "distinct3": 1.0
+    },
+    "80": {
+      "loss": 3.1,
+      "ppl": 22.199664935433766,
+      "distinct3": 1.0
+    },
+    "88": {
+      "loss": 4.432,
+      "ppl": 84.0830259999187,
+      "distinct3": 1.0
+    },
+    "96": {
+      "loss": 22.161,
+      "ppl": 4210587288.743326,
+      "distinct3": 1.0
+    },
+    "104": {
+      "loss": 127.337,
+      "ppl": 2.0024752030554682e+55,
+      "distinct3": 1.0
+    },
+    "112": {
+      "loss": null,
+      "ppl": null,
+      "diverged": true,
+      "distinct3": null
+    },
+    "128": {
+      "loss": null,
+      "ppl": null,
+      "diverged": true,
+      "distinct3": null
+    }
+  }
+}

@@ -9,6 +9,9 @@ from . import core
 def _sample_from(logits: torch.Tensor, idx: torch.Tensor, temperature: float,
                  top_k: int | None, repetition_penalty: float) -> torch.Tensor:
     """Shared next-token sampling for all architectures. ``(idx: (B, L) history)``"""
+    # Runaway settling can push states/logits to inf/NaN — sanitize BEFORE
+    # softmax/multinomial, or the device-side assert takes down the queue.
+    logits = torch.nan_to_num(logits, nan=0.0, posinf=30.0, neginf=-30.0)
     if repetition_penalty != 1.0:
         logits = core.apply_repetition_penalty(logits, idx, repetition_penalty)
     if temperature <= 0:

@@ -1,0 +1,165 @@
+import math
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import depth_analysis as da
+from nca_lm import core_2d
+from nca_lm.model_2d import NCA2D_LM
+from tsweep import load_val_slice
+
+
+class TestPerPositionNll:
+    def test_mean_equals_flat_cross_entropy(self):
+        g = torch.Generator().manual_seed(0)
+        logits = torch.randn(3, 7, 50, generator=g)
+        y = torch.randint(0, 50, (3, 7), generator=g)
+        nll = da.per_position_nll(logits, y)
+        assert nll.shape == (3, 7)
+        flat = F.cross_entropy(logits.reshape(-1, 50), y.reshape(-1))
+        assert nll.mean().item() == pytest.approx(flat.item(), rel=1e-5)
+
+    def test_perfect_prediction_costs_nothing(self):
+        logits = torch.full((1, 4, 10), -20.0)
+        logits[0, torch.arange(4), torch.arange(4) + 1] = 20.0
+        y = torch.arange(1, 5).unsqueeze(0)
+        assert da.per_position_nll(logits, y).max() < 1e-6
+
+
+class TestSettlingStats:
+    def test_cascade_grows_geometrically(self):
+        base = torch.randn(2, 3, 4, generator=torch.Generator().manual_seed(0))
+        traj = torch.stack([1.5 ** t * base for t in range(6)])
+        norms, change = da.settling_stats(traj)
+        assert norms.shape == (6,) and change.shape == (5,)
+        assert da.geometric_growth(norms, 1, 5) == pytest.approx(1.5, rel=1e-5)
+        assert change.tolist() == pytest.approx([0.5] * 5, rel=1e-4)
+
+    def test_fixed_point_settles(self):
+        g = torch.Generator().manual_seed(1)
+        fixed = torch.randn(2, 3, 4, generator=g)
+        bump = torch.randn(2, 3, 4, generator=g)
+        traj = torch.stack([fixed + 0.5 ** t * bump for t in range(9)])
+        norms, change = da.settling_stats(traj)
+        assert da.geometric_growth(norms, 4, 8) == pytest.approx(1.0, abs=5e-3)
+        assert change[0] > 0.2 and change[-1] < 0.02
+        assert all(a > b for a, b in zip(change[:-1], change[1:]))
+        # The bump halves per step, so past the first step so must the change.
+        ratio = change[2:] / change[1:-1]
+        assert (ratio - 0.5).abs().max() < 0.02
+
+    def test_growth_is_static_for_constant_norm(self):
+        assert da.geometric_growth(torch.full((5,), 3.0), 1) == pytest.approx(1.0)
+
+    def test_growth_degenerate_window_is_nan(self):
+        assert math.isnan(da.geometric_growth(torch.ones(3), 2))
+
+
+class TestBandStats:
+    def test_disjoint_strengths_give_oracle_headroom(self):
+        # Band A is perfect on the first half, band B on the second.
+        nll = torch.tensor([[0.0, 0.0, 4.0, 4.0], [4.0, 4.0, 0.0, 0.0]])
+        s = da.band_stats(nll)
+        assert s["ppl"] == pytest.approx([math.exp(2.0)] * 2)
+        assert s["win_rate"] == [0.5, 0.5]
+        assert s["tie_rate"] == 0.0
+        assert s["oracle_ppl"] == pytest.approx(1.0)
+        assert s["oracle_gain"] == pytest.approx(1.0 - 1.0 / math.exp(2.0))
+        assert s["edge_mean_abs_nll_gap"] == pytest.approx(4.0)
+        assert s["edge_disagree_rate"] == 1.0
+
+    def test_identical_bands_are_all_ties_with_no_headroom(self):
+        s = da.band_stats(torch.tensor([[1.0, 2.0, 3.0]] * 3))
+        assert s["win_rate"] == [0.0, 0.0, 0.0]
+        assert s["tie_rate"] == 1.0
+        assert s["oracle_gain"] == pytest.approx(0.0, abs=1e-6)
+
+    def test_single_band(self):
+        s = da.band_stats(torch.tensor([[0.5, 1.5]]))
+        assert s["ppl"] == pytest.approx([math.exp(1.0)])
+        assert s["win_rate"] == [1.0]
+        assert s["oracle_gain"] == 0.0
+
+    def test_empty_rejected(self):
+        with pytest.raises(ValueError):
+            da.band_stats(torch.empty(2, 0))
+
+
+class TestNllByContext:
+    def test_buckets_by_rows_of_context(self):
+        width, L = 4, 16
+        nll = (torch.arange(L).float() // width).repeat(2, 1)  # nll = row index
+        out = da.nll_by_context(nll, width, edges=(0, 1, 2, 4))
+        got = [(b["rows"], b["n"], b["nll"]) for b in out]
+        assert got == [([0, 1], 8, 0.0), ([1, 2], 8, 1.0), ([2, 4], 16, 2.5)]
+
+    def test_skips_empty_buckets(self):
+        out = da.nll_by_context(torch.zeros(1, 8), 4, edges=(0, 2, 4))
+        assert out == [{"rows": [0, 2], "n": 8, "nll": 0.0}]
+
+
+class TestField2dHelpers:
+    def _model(self):
+        torch.manual_seed(3)
+        m = NCA2D_LM(vocab_size=32, d_model=8, hidden=8, grid_width=8, n_steps=4)
+        return m.eval()
+
+    def test_trajectory_matches_settle_at_every_step(self):
+        m = self._model()
+        x = torch.randint(0, 32, (2, 16))
+        traj = da.state_trajectory(m, x, 5)
+        assert traj.shape == (6, 2, 16, 8) and traj.dtype == torch.float64
+        params = tuple(p.double() for p in m.rule_params())
+        s = m.emb(x).double()
+        for k in range(1, 6):
+            s = core_2d.step_field_2d(s, m.grid_width, params)
+            assert torch.equal(traj[k], s)
+
+    def test_trajectory_rejects_other_archs(self):
+        x = torch.zeros(1, 1, dtype=torch.long)
+        with pytest.raises(ValueError):
+            da.state_trajectory(torch.nn.Identity(), x, 1)
+
+    def test_chunked_nll_matches_forward(self):
+        m = self._model()
+        x = torch.randint(0, 32, (2, 16))
+        y = torch.randint(0, 32, (2, 16))
+        nll = da.chunked_nll(m, x, y, steps=3, chunk=5)  # ragged tail chunk
+        ref = F.cross_entropy(m(x, steps=3).transpose(1, 2), y, reduction="none")
+        assert torch.allclose(nll, ref, atol=1e-5)
+
+
+class TestAnalyseDepths:
+    def test_smoke_reports_every_section(self):
+        torch.manual_seed(0)
+        m = NCA2D_LM(vocab_size=32, d_model=8, hidden=8, grid_width=8, n_steps=4)
+        ids = torch.randint(0, 32, (600,))
+        r = da.analyse_depths(m, ids, bands=[2, 4], seq_len=32, long_seq_len=64,
+                              long_windows=4, settle_steps=16, batch_size=4)
+        assert r["bands"] == [2, 4]
+        assert len(r["settling"]["norm"]) == 17
+        assert set(r["settling"]["growth"]) == {"1-8", "8-16"}
+        assert r["native"]["n_positions"] == 18 * 32
+        assert len(r["native"]["bands"]["ppl"]) == 2
+        assert set(r["native"]["by_context"]) == {"2", "4"}
+        lc = r["long_context"]
+        assert lc["seq_len"] == 64 and lc["n_windows"] == 4
+        assert lc["deep"]["from_col"] == 16
+        assert len(lc["deep"]["ppl"]) == 2
+
+
+class TestClean:
+    def test_non_finite_becomes_none_and_structure_survives(self):
+        out = da._clean({"a": float("nan"), "b": [1.0, float("inf")],
+                         "c": "x", "d": 3, "e": True, "f": None})
+        assert out == {"a": None, "b": [1.0, None], "c": "x", "d": 3,
+                       "e": True, "f": None}
+
+
+class TestValSlice:
+    def test_reads_exact_tail(self, tmp_path):
+        p = tmp_path / "c.txt"
+        p.write_text("abcdefghij", encoding="utf-8")
+        assert load_val_slice(str(p), 4) == "ghij"
+        assert load_val_slice(str(p), 100) == "abcdefghij"
