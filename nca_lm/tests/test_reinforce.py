@@ -1,10 +1,13 @@
 """Tests for RLVR: salt/food rewards, group advantages, policy loss math."""
 
+import math
+
+import pytest
 import torch
 
 from nca_lm.battery import TASKS
 from nca_lm.reinforce import (group_advantages, policy_gradient_loss,
-                              reward_for)
+                              reward_for, rlvr_step, sample_group)
 
 
 class TestRewards:
@@ -96,3 +99,63 @@ class TestBackoff:
         from nca_lm.data_pipeline import backoff_delay
         assert backoff_delay(429, 2) is None
         assert backoff_delay(404, 0) is None
+
+
+BOILING_Q = "At what temperature does water boil at standard pressure?"
+
+
+class _StubTok:
+    """Word-per-token stub: encode yields distinct small ids, decode a
+    canned answer — the fact verifier must see food whatever the untrained
+    mold actually samples."""
+
+    def __init__(self, vocab: int = 32,
+                 text: str = "The boiling point of water is 100 c."):
+        self.vocab = vocab
+        self.text = text
+
+    def encode(self, prompt: str):
+        class _R:
+            ids = [(i * 7 + 1) % self.vocab
+                   for i in range(len(prompt.split()))]
+        return _R()
+
+    def decode(self, ids) -> str:
+        return self.text
+
+
+class TestFactTaskStep:
+    def _tiny(self, V=32):
+        from nca_lm.model import NCA_LM
+        torch.manual_seed(0)
+        model = NCA_LM(vocab_size=V, d_model=8, hidden=8, radius=2,
+                       n_steps=3)
+        return model, torch.optim.Adam(model.parameters(), lr=1e-3)
+
+    def test_sample_group_prompt_override(self):
+        model, _ = self._tiny()
+        ids, sampled = sample_group(model, _StubTok(), "unused", "cpu", k=2,
+                                    max_new_tokens=2, prompt="Q\n")
+        assert ids.shape == (2, 1)  # the stub prompt is one word long
+        assert len(sampled) == 2
+
+    def test_mixed_code_and_fact_batch_learns_from_both(self):
+        from nca_lm.truth import FactTask
+        model, opt = self._tiny()
+        tasks = [TASKS[0], FactTask(context=BOILING_Q)]
+        tel = rlvr_step(model, _StubTok(), opt, tasks, "cpu", k=2,
+                        max_new_tokens=4, gen_budget=24)
+        # The stub's canned text answers the boiling question (food) but
+        # is a syntax error as code (salt): both verifiers fired.
+        assert tel["food"] == 2 and tel["salt"] == 2
+        assert tel["groups"] == 2
+        assert tel["reward"] == pytest.approx((2 * 1.0 + 2 * -0.5) / 4)
+        assert math.isfinite(tel["loss"])
+
+    def test_fact_task_defaults_to_seed_facts(self):
+        from nca_lm.truth import FactTask
+        model, opt = self._tiny()
+        tel = rlvr_step(model, _StubTok(), opt,
+                        [FactTask(context=BOILING_Q)], "cpu", k=1,
+                        max_new_tokens=4)
+        assert tel["food"] == 1 and tel["salt"] == 0

@@ -72,10 +72,15 @@ def policy_gradient_loss(logits: torch.Tensor, y: torch.Tensor,
 @torch.no_grad()
 def sample_group(model, tok, task: str, device: str, k: int,
                  max_new_tokens: int = 96, temperature: float = 0.9,
-                 repetition_penalty: float = 1.2, seed: int | None = None):
-    """Sample k completions for one task. (input_ids, sampled_ids list)"""
+                 repetition_penalty: float = 1.2, seed: int | None = None,
+                 prompt: str | None = None):
+    """Sample k completions for one task. (input_ids, sampled_ids list)
+
+    ``prompt`` overrides the default code scaffold: fact tasks answer in
+    plain text and are prompted with their context alone.
+    """
     from agent import build_prompt
-    prompt = build_prompt(task)
+    prompt = prompt if prompt is not None else build_prompt(task)
     ids = tok.encode(prompt).ids
     x = torch.tensor([ids] * k, dtype=torch.long, device=device)
     outs = []
@@ -88,16 +93,24 @@ def sample_group(model, tok, task: str, device: str, k: int,
     return torch.tensor([ids] * k, dtype=torch.long), outs
 
 
-def rlvr_step(model, tok, optimizer, tasks: list[str], device: str,
+def rlvr_step(model, tok, optimizer, tasks: list, device: str,
               k: int = 4, lr_scale: float = 1.0, max_new_tokens: int = 96,
               temperature: float = 0.9, seed: int | None = None,
               gen_budget: int = 24, baseline: float = 0.0,
-              baseline_decay: float = 0.95) -> dict:
+              baseline_decay: float = 0.95,
+              facts: list | None = None) -> dict:
     """One GRPO-style update over a batch of tasks. Returns telemetry.
 
+    A task is either a code-task string or a truth.FactTask (conversation,
+    verified against facts instead of a subprocess run); batches may mix
+    both. ``facts`` backs the fact tasks, defaulting to the seed set.
     ``baseline`` is an EMA of past mean reward; the new baseline value is
     returned in the telemetry for the caller to thread through.
     """
+    from nca_lm.truth import FactTask, build_answer_prompt, load_facts, \
+        reward_for_answer
+    if facts is None and any(isinstance(t, FactTask) for t in tasks):
+        facts = load_facts()
     model.train()
     total_reward, food, salt = 0.0, 0, 0
     n_samples = 0
@@ -105,16 +118,26 @@ def rlvr_step(model, tok, optimizer, tasks: list[str], device: str,
     new_baseline = baseline
     for t_i, task in enumerate(tasks[:gen_budget // k]):
         seed = None if seed is None else seed + t_i * 1000
+        # A fact task is conversation: the context is its own prompt and
+        # the verifier is the truth verdict, not a code run.
+        fact_task = isinstance(task, FactTask)
         prompt_ids, sampled = sample_group(
-            model, tok, task, device, k, max_new_tokens, temperature,
-            repetition_penalty=1.2, seed=seed)
+            model, tok, task.context if fact_task else task, device, k,
+            max_new_tokens, temperature, repetition_penalty=1.2, seed=seed,
+            prompt=build_answer_prompt(task.context) if fact_task else None)
         texts = [tok.decode(s) for s in sampled]
-        codes = [extract_code(t) for t in texts]
         rewards, verdicts = [], []
-        for code, task_name in zip(codes, [task] * k):
-            r, verdict = reward_for(code, task_name)
-            rewards.append(r)
-            verdicts.append(verdict)
+        if fact_task:
+            for text in texts:
+                r, v = reward_for_answer(text, task.context, facts)
+                rewards.append(r)
+                verdicts.append(v)
+        else:
+            codes = [extract_code(t) for t in texts]
+            for code, task_name in zip(codes, [task] * k):
+                r, verdict = reward_for(code, task_name)
+                rewards.append(r)
+                verdicts.append(verdict)
         rewards_t = torch.tensor(rewards, device=device)
         adv = group_advantages(rewards_t, baseline=baseline)
         for r in rewards:
