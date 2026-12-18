@@ -197,7 +197,7 @@ class TestGateStats:
 
 
 class TestGateReport:
-    def test_growth_is_measured_from_the_shallow_bands_step(self, monkeypatch):
+    def _run(self, monkeypatch, device):
         # State norms are 1 + step everywhere, except column 3 of each window,
         # which doubles every step once past the shallow band (step 8) and
         # runs away at the deep band (step 16).
@@ -207,10 +207,13 @@ class TestGateReport:
             for k in range(10, steps + 1):
                 out[k, :, 3] = 1.0 + k * 2.0 ** (k - 8)
             return out
-        monkeypatch.setattr(da, "state_norms", fake_norms)
+
+        def norms_on(model, x, steps):
+            return fake_norms(model, x, steps).to(device)
+        monkeypatch.setattr(da, "state_norms", norms_on)
         bands = [8, 16]
         ids = torch.arange(4 * 12 + 1)         # four windows of 12 tokens
-        nll = torch.full((2, 4 * 12), 2.0)
+        nll = torch.full((2, 4 * 12), 2.0)     # on the CPU, wherever the norms are
         nll[1, 3::12] = 1e6
         g = da.gate_report(None, nll, bands, ids, 12, batch_size=2)["8->16"]
         assert g["hot"] == 4
@@ -221,6 +224,16 @@ class TestGateReport:
             (math.log(17 / 9) + math.log(4097 / 9)) / 2, abs=1e-3)
         assert g["first_seen"]["hot_median_step"] == 13.0
         assert g["first_seen"]["ordinary_share"] == 0.0
+        return g
+
+    def test_growth_is_measured_from_the_shallow_bands_step(self, monkeypatch):
+        self._run(monkeypatch, "cpu")
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_norms_on_a_gpu_with_the_losses_on_the_cpu(self, monkeypatch):
+        gpu = self._run(monkeypatch, "cuda")
+        monkeypatch.undo()
+        assert gpu["gate"] == self._run(monkeypatch, "cpu")["gate"]
 
 
 class TestStateNorms:

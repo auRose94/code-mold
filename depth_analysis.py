@@ -331,6 +331,7 @@ def gate_report(model, nll: torch.Tensor, bands: list, ids: torch.Tensor,
     deepest, K = max(bands), len(bands)
     norms = torch.cat([state_norms(model, x, deepest).float().reshape(deepest + 1, -1)
                        for x, _ in _batches(ids, seq_len, batch_size)], dim=1)
+    nll = nll.to(norms.device)
     out = {}
     for s, d in (octave_pairs(bands) if pairs is None else pairs):
         shallow = norms[s:s + 1].clamp(min=1e-300)       # rows are steps, as bands are
