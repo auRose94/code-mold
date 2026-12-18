@@ -236,6 +236,7 @@ with one band per step sampled ∝ 1/depth:
 | 3-band baseline | 16.2 | 15.8 | 16.3 / 0.006% | 20.6 / 0.30% | 55.5 / 1.95% | | |
 | → five octaves, clamped | 16.3 | 16.3 | 16.7 / 0.014% | 19.3 / 0.19% | 35.8 / 1.25% | 7057 / 11.5% | |
 | → five octaves, clamped + tail | 15.3 | 15.3 | 15.5 / 0.011% | 16.7 / 0.11% | 18.8 / 0.27% | 52 / 2.1% | 3040 / 10% |
+| five octaves from scratch, clamped | 16.3 | 16.3 | 16.2 / 0.000% | 16.3 / 0.000% | 16.3 / 0.000% | 16.6 / 0.001% | 17.9 / 0.067% |
 | five octaves from scratch, clamped + tail | 16.0 | 16.0 | 16.1 / 0.005% | 16.2 / 0.010% | 16.4 / 0.033% | 16.7 / 0.033% | 17.1 / 0.033% |
 | **T=8 alone → three bands → five octaves, tail** | **12.8** | **13.1** | **13.2 / 0.002%** | **13.6 / 0.004%** | **14.2 / 0.004%** | **16.2 / 0.007%** | **19.8 / 0.013%** |
 
@@ -264,7 +265,9 @@ with one band per step sampled ∝ 1/depth:
   fine-tuning the settled 3-band model onto five octaves reads 22.7 at
   T=128 unclamped (it is stable too), 35.8 clamped. `--band-loss-tail F`
   lets a capped position keep a fraction F of its gradient; with clamp 20
-  and tail 0.05 that fine-tune reads 18.8.
+  and tail 0.05 that fine-tune reads 18.8. From scratch the tail changes
+  little: under the full schedule the clamp alone gives 16.3 flat from T=8
+  to T=128, and clamp plus tail 16.0 rising to 16.4.
 - **The recipe: one band, then bands, then octaves, each a fine-tune with
   the tail.** Bands from scratch cost 1.30x at the native depth, and so do
   octaves: a T=8 model reads 13.2, the same model band-aligned reads 13.5
@@ -272,9 +275,9 @@ with one band per step sampled ∝ 1/depth:
   15.8. Carried on to five octaves it is the best model at every band
   through T=192, reads *better* at T=8 than the one-band model it started
   from, and keeps runaways to 0.004% at T=128. From scratch the five
-  octaves give the flattest field of all — 16.0 to 17.1 across T=8 to
-  T=256 — at a worse level through T=192, and the one still holding at
-  T=256 (17.1 against 19.8).
+  octaves give the flattest fields of all — 16.0 to 17.1, or 16.3 to 17.9,
+  across T=8 to T=256 — at a worse level than the staged route through
+  T=192; only at T=256 do they hold better (17.1 against 19.8).
 - Zero-initialising the rule is no help once the clamp is there: 41.3 at
   T=8 against 40.2 for standard init, three bands from scratch.
 
