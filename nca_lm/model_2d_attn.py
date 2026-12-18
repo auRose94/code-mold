@@ -7,11 +7,13 @@ task signal *dilutes* over diffusion hops (not because capacity is missing),
 direct access to the past should crack it at matched scale.
 """
 
+from typing import Sequence
+
 import torch
 import torch.nn as nn
 
 from . import core, core_2d, core_attn
-from .model import _sample_from
+from .model import GenerationInfo, _sample_from
 
 
 class NCA2DAttn_LM(nn.Module):
@@ -96,27 +98,63 @@ class NCA2DAttn_LM(nn.Module):
     def generate(self, prompt: torch.Tensor, max_new_tokens: int = 64,
                  temperature: float = 1.0, top_k: int | None = None,
                  repetition_penalty: float = 1.0,
-                 seed: int | None = None) -> torch.Tensor:
-        """Exact incremental generation via per-step trajectory caching."""
+                 seed: int | None = None, steps: int | None = None,
+                 stop_ids: Sequence[int] | None = None) -> torch.Tensor:
+        """Exact incremental generation via per-step trajectory caching.
+
+        ``steps`` settles to that depth instead of the trained ``n_steps``
+        (the depth dial); ``stop_ids`` ends generation as soon as a sampled
+        token joins the set — the stop token is kept, so the result can be
+        shorter than ``max_new_tokens`` new tokens.
+        """
+        out, _ = self.generate_with_info(prompt, max_new_tokens, temperature,
+                                         top_k, repetition_penalty, seed,
+                                         steps, stop_ids)
+        return out
+
+    @torch.no_grad()
+    def generate_with_info(self, prompt: torch.Tensor,
+                           max_new_tokens: int = 64,
+                           temperature: float = 1.0, top_k: int | None = None,
+                           repetition_penalty: float = 1.0,
+                           seed: int | None = None, steps: int | None = None,
+                           stop_ids: Sequence[int] | None = None,
+                           ) -> tuple[torch.Tensor, GenerationInfo]:
+        """``generate`` plus its outcome: ``(ids, GenerationInfo)``.
+
+        With a batch, rows keep generating until every row has sampled a
+        stop token; trim each row at its own first stop token afterwards.
+        """
         if seed is not None:
             torch.manual_seed(seed)
         if prompt.ndim == 1:
             prompt = prompt.unsqueeze(0)
         idx = prompt.clone()
         W = self.grid_width
+        depth = self.n_steps if steps is None else max(1, steps)
+        stop_t = None
+        if stop_ids is not None:
+            stop_t = torch.as_tensor(list(stop_ids), dtype=torch.long,
+                                     device=idx.device)
+        stop_reason = "length"
 
         traj = [self.emb(idx)]
-        for _ in range(self.n_steps):
+        for _ in range(depth):
             traj.append(self._step(traj[-1], dropout=None))
 
         for _ in range(max_new_tokens):
             logits = core.readout(traj[-1], self.w_out, self.b_out)[:, -1]
             nxt = _sample_from(logits, idx, temperature, top_k,
                                repetition_penalty)
+            if stop_t is not None and stop_t.numel() and bool(
+                    (nxt.unsqueeze(-1) == stop_t).any(-1).all()):
+                idx = torch.cat([idx, nxt], dim=1)
+                stop_reason = "stop"
+                break
 
             # Evolve the new cell; its step-0 state must join traj[0].
             new_traj = [self.emb(nxt)]  # (B, 1, D)
-            for k in range(1, self.n_steps + 1):
+            for k in range(1, depth + 1):
                 ctx = torch.cat([traj[k - 1], new_traj[k - 1]], dim=1)
                 percept2d = core_2d.build_causal_percept_2d(ctx, W)[:, -1:]
                 pooled = core_attn.causal_attention_pool(
@@ -126,4 +164,4 @@ class NCA2DAttn_LM(nn.Module):
                     *self.rule_params()))
             traj = [torch.cat([t, nt], dim=1) for t, nt in zip(traj, new_traj)]
             idx = torch.cat([idx, nxt], dim=1)
-        return idx
+        return idx, GenerationInfo(idx.size(1) - prompt.size(1), stop_reason)

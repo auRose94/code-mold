@@ -1,9 +1,23 @@
 """Trainable module wrapping the pure-functional NCA-LM core."""
 
+from typing import NamedTuple, Sequence
+
 import torch
 import torch.nn as nn
 
 from . import core
+
+
+class GenerationInfo(NamedTuple):
+    """What one generate() call did, beyond the returned ids.
+
+    ``stop_reason`` is "stop" when a sampled token hit ``stop_ids`` — the
+    stop token stays in the output, so the result can be short — or
+    "length" when the budget ran out first. ``generated_tokens`` counts
+    the tokens appended after the prompt, stop token included.
+    """
+    generated_tokens: int
+    stop_reason: str
 
 
 def _sample_from(logits: torch.Tensor, idx: torch.Tensor, temperature: float,
@@ -97,7 +111,8 @@ class NCA_LM(nn.Module):
     def generate(self, prompt: torch.Tensor, max_new_tokens: int = 64,
                  temperature: float = 1.0, top_k: int | None = None,
                  repetition_penalty: float = 1.0,
-                 seed: int | None = None) -> torch.Tensor:
+                 seed: int | None = None, steps: int | None = None,
+                 stop_ids: Sequence[int] | None = None) -> torch.Tensor:
         """Autoregressive generation with exact incremental field evolution.
 
         Cells only perceive leftward, so appending a token never changes the
@@ -106,6 +121,29 @@ class NCA_LM(nn.Module):
         it would see in a full batch recomputation — equivalent to re-running
         ``forward`` on the extended sequence (verified per-step in tests),
         at O(radius) rule applications per timestep.
+
+        ``steps`` settles to that depth instead of the trained ``n_steps``
+        (the depth dial); ``stop_ids`` ends generation as soon as a sampled
+        token joins the set — the stop token is kept, so the result can be
+        shorter than ``max_new_tokens`` new tokens.
+        """
+        out, _ = self.generate_with_info(prompt, max_new_tokens, temperature,
+                                         top_k, repetition_penalty, seed,
+                                         steps, stop_ids)
+        return out
+
+    @torch.no_grad()
+    def generate_with_info(self, prompt: torch.Tensor,
+                           max_new_tokens: int = 64,
+                           temperature: float = 1.0, top_k: int | None = None,
+                           repetition_penalty: float = 1.0,
+                           seed: int | None = None, steps: int | None = None,
+                           stop_ids: Sequence[int] | None = None,
+                           ) -> tuple[torch.Tensor, GenerationInfo]:
+        """``generate`` plus its outcome: ``(ids, GenerationInfo)``.
+
+        With a batch, rows keep generating until every row has sampled a
+        stop token; trim each row at its own first stop token afterwards.
         """
         if seed is not None:
             torch.manual_seed(seed)
@@ -114,10 +152,16 @@ class NCA_LM(nn.Module):
         idx = prompt.clone()
         if idx.ndim != 2:
             raise ValueError(f"prompt must be (B, L) or (L,), got {prompt.shape}")
+        depth = self.n_steps if steps is None else max(1, steps)
+        stop_t = None
+        if stop_ids is not None:
+            stop_t = torch.as_tensor(list(stop_ids), dtype=torch.long,
+                                     device=idx.device)
+        stop_reason = "length"
 
         # Settle the prompt once, keeping every timestep's snapshot.
         traj = [self.encode(idx)]  # traj[k] = field state at step k
-        for _ in range(self.n_steps):
+        for _ in range(depth):
             traj.append(core.step_field(traj[-1], self.radius,
                                         self.rule_params()))
 
@@ -126,12 +170,17 @@ class NCA_LM(nn.Module):
             logits = core.readout(traj[-1], self.w_out, self.b_out)[:, -1]
             nxt = _sample_from(logits, idx, temperature, top_k,
                                repetition_penalty)
+            if stop_t is not None and stop_t.numel() and bool(
+                    (nxt.unsqueeze(-1) == stop_t).any(-1).all()):
+                idx = torch.cat([idx, nxt], dim=1)
+                stop_reason = "stop"
+                break
 
             # Evolve the new cell against the cached trajectory snapshots:
             # at its step k it must perceive neighbors' step-(k-1) states,
             # exactly as the batch path would compute them.
             new_traj = [self.encode(nxt)]  # (B, 1, D)
-            for k in range(1, self.n_steps + 1):
+            for k in range(1, depth + 1):
                 ctx = torch.cat([traj[k - 1], new_traj[k - 1]], dim=1)
                 percept = core.build_causal_percept(ctx, self.radius)[:, -1:]
                 new_traj.append(new_traj[-1] + core.mlp(
@@ -140,4 +189,4 @@ class NCA_LM(nn.Module):
             # Append. Existing cells' trajectories are unchanged (causality).
             traj = [torch.cat([t, nt], dim=1) for t, nt in zip(traj, new_traj)]
             idx = torch.cat([idx, nxt], dim=1)
-        return idx
+        return idx, GenerationInfo(idx.size(1) - prompt.size(1), stop_reason)
