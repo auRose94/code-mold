@@ -84,23 +84,29 @@ def band_ppl_str(depths: list, losses: list) -> str:
         for d, v in zip(depths, losses))
 
 
-def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0) -> torch.Tensor:
+def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0,
+               tail: float = 0.0) -> torch.Tensor:
     """Mean next-token loss; with ``clamp`` (nats) no position counts for more.
 
     A settled field fails at depth on a few hundredths of a percent of
     positions, and their losses run to 1e10. Unclamped, those few positions
-    are the whole gradient of a deep band; clamped, the band trains on the
-    positions it can actually learn. Clamped positions get no gradient,
-    which also makes deep anchors self-delaying for a field that is still
-    explosive there: they stay silent until the shallow bands have settled it.
+    are the whole gradient of a deep band. Clamped with ``tail`` 0 they get
+    no gradient at all, which keeps training stable but never heals them,
+    and makes deep anchors self-delaying for a field that is still explosive
+    there: they stay silent until the shallow bands have settled it. With
+    ``tail`` > 0 a position beyond the clamp keeps a gradient shrunk to that
+    fraction (``clamp + tail * (nll - clamp)``): bounded influence, so the
+    runaway cells are still pulled back.
     """
     nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
                           reduction="none")
-    return nll.clamp(max=clamp).mean() if clamp > 0 else nll.mean()
+    if clamp <= 0:
+        return nll.mean()
+    return torch.where(nll > clamp, clamp + tail * (nll - clamp), nll).mean()
 
 
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
-              bf16: bool = False, clamp: float = 0.0) -> float:
+              bf16: bool = False, clamp: float = 0.0, tail: float = 0.0) -> float:
     """One optimizer step's forward and backward. Returns the loss value.
 
     Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
@@ -109,13 +115,14 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     as soon as it has backpropagated (peak memory: one band, not all of
     them). With weights, one band is drawn per step, so the expected cost
     is sum_i p_i * T_i rather than sum_i T_i. ``clamp`` caps what one
-    position may contribute to a band's loss (see ``token_loss``).
+    position may contribute to a band's loss and ``tail`` is the gradient
+    a capped position keeps (see ``token_loss``).
     """
     ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
            if bf16 else contextlib.nullcontext())
     if depths == [None]:
         with ctx:
-            loss = token_loss(model(x), y, clamp)
+            loss = token_loss(model(x), y, clamp, tail)
         loss.backward()
         return loss.item()
     chosen = ([depths[rng.choices(range(len(depths)), weights)[0]]]
@@ -123,7 +130,7 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     total = 0.0
     for d in chosen:
         with ctx:
-            part = token_loss(model(x, steps=d), y, clamp) / len(chosen)
+            part = token_loss(model(x, steps=d), y, clamp, tail) / len(chosen)
         part.backward()
         total += part.item()
     return total
@@ -533,7 +540,8 @@ def train(args):
             # Single band, every band each step, or one sampled band — the
             # same weights must stay coherent wherever they are anchored.
             loss = band_step(model, x, y, depth_list, band_probs, band_rng,
-                             bf16=bf16_enabled, clamp=args.band_loss_clamp)
+                             bf16=bf16_enabled, clamp=args.band_loss_clamp,
+                             tail=args.band_loss_tail)
             grad_norm, finite = clip_grad_norm_safe(model.parameters(), 1.0)
             if finite:
                 opt.step()
@@ -690,6 +698,10 @@ if __name__ == "__main__":
                    help="cap on what one position may add to a band's loss, in "
                         "nats (0=off). Deep bands otherwise consist of a few "
                         "runaway positions whose losses reach 1e10.")
+    p.add_argument("--band-loss-tail", type=float, default=0.0,
+                   help="fraction of its gradient a capped position keeps "
+                        "(0=silent). Small values pull runaway cells back "
+                        "without letting them dominate the band.")
     p.add_argument("--multi-depth", type=str, default=None,
                    help="comma-separated settling depths to anchor, e.g. "
                         "8,16,32 (depth-capable arches only)")

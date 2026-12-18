@@ -125,6 +125,25 @@ class TestParseDepthsAndWeights:
         assert logits.grad[0, 7].abs().sum() == 0          # the runaway: silent
         assert logits.grad[0, :7].abs().sum() > 0          # the rest: as before
 
+    def test_tail_keeps_a_shrunk_gradient_on_runaway_positions(self):
+        def grads(clamp, tail):
+            logits = torch.zeros(1, 100, 4)
+            logits[0, 7, 0] = -1000.0
+            logits.requires_grad_(True)
+            y = torch.zeros(1, 100, dtype=torch.long)
+            loss = token_loss(logits, y, clamp, tail)
+            loss.backward()
+            return loss.item(), logits.grad
+
+        full, g_full = grads(0.0, 0.0)
+        runaway = 1000.0 + math.log(3.0)
+        loss, g = grads(20.0, 0.05)
+        assert loss == pytest.approx((99 * math.log(4) + 20 + 0.05 * (runaway - 20)) / 100)
+        # The runaway keeps 5% of the gradient it would have had unclamped...
+        assert torch.allclose(g[0, 7], 0.05 * g_full[0, 7])
+        # ...and every other position is exactly as it was.
+        assert torch.allclose(g[0, :7], g_full[0, :7]) and torch.allclose(g[0, 8:], g_full[0, 8:])
+
 
 class TestClipGradNormSafe:
     def params(self, *values):
