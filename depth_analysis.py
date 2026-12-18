@@ -34,6 +34,8 @@ from tsweep import load_val_slice
 
 CORPUS = "data/code_corpus-w4-sp.txt"
 ROW_EDGES = (0, 1, 2, 4, 8, 16, 32)  # rows of visible context, bucket bounds
+# A position loss above this (nats) is a cell running away, not a hard token.
+RUNAWAY_NATS = 50.0
 
 
 def per_position_nll(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
@@ -90,6 +92,29 @@ def band_stats(nll: torch.Tensor) -> dict:
         "oracle_gain": (1.0 - oracle_ppl / ppl.min()).item(),
         "edge_mean_abs_nll_gap": gap.mean().item(),
         "edge_disagree_rate": (gap > 0.5).double().mean().item(),
+    }
+
+
+def robust_stats(nll: torch.Tensor, cap: float = RUNAWAY_NATS) -> dict:
+    """One band per position, because its mean is only its failures.
+
+    ``ppl`` is the mean over the finite positions. ``capped_ppl`` counts no
+    position for more than ``cap`` nats, ``median_ppl`` ignores the tail
+    altogether, and ``runaway`` is the share of positions beyond the cap
+    (non-finite ones included). A settled field at depth keeps its median
+    and loses its mean: 3.7 -> 114,709 nats at T=96 with 0.31% runaways.
+    """
+    flat = nll.reshape(-1).float()
+    bad = ~torch.isfinite(flat)
+    safe = torch.where(bad, torch.full_like(flat, cap), flat)
+    finite = flat[~bad]
+    return {
+        "n": flat.numel(),
+        "ppl": _exp(finite.mean()) if finite.numel() else None,
+        "capped_ppl": _exp(safe.clamp(max=cap).mean()),
+        "median_ppl": _exp(finite.median()) if finite.numel() else None,
+        "max_nll": _finite(finite.max()) if finite.numel() else None,
+        "runaway": ((flat > cap) | bad).double().mean().item(),
     }
 
 
@@ -230,6 +255,7 @@ def analyse_depths(model, val_ids: torch.Tensor, bands: list[int], seq_len: int,
     out["native"] = {
         "n_positions": nll.shape[1],
         "bands": band_stats(nll),
+        "robust": {str(T): robust_stats(nll[i]) for i, T in enumerate(bands)},
         "by_context": {str(T): _ppl_by_context(nll[i].view(-1, seq_len), W,
                                                context_edges)
                        for i, T in enumerate(bands)},
@@ -282,6 +308,12 @@ def _summary(name: str, r: dict) -> None:
         print(f"  {label:<10} {ppl}  | oracle {_fmt(b['oracle_ppl'], 2)}"
               f" (gain {_fmt(100 * b['oracle_gain'], 1)}%)"
               f"  ties {_fmt(100 * b['tie_rate'], 1)}%")
+    # What the mean hides: capped perplexity and the share of runaways.
+    robust = r["native"]["robust"]
+    print("  capped     " + "  ".join(
+        f"T{T}:{_fmt(robust[str(T)]['capped_ppl'], 2)}"
+        f"/{100 * robust[str(T)]['runaway']:.3f}%" for T in r["bands"])
+        + "   (perplexity / runaway positions)")
 
 
 def main():

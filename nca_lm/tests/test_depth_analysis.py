@@ -86,6 +86,40 @@ class TestBandStats:
             da.band_stats(torch.empty(2, 0))
 
 
+class TestRobustStats:
+    def test_a_few_runaways_own_the_mean_and_nothing_else(self):
+        # 999 ordinary positions at 3 nats, one at five thousand.
+        nll = torch.full((1000,), 3.0)
+        nll[7] = 5000.0
+        s = da.robust_stats(nll)
+        assert s["ppl"] > 1000                      # the mean is the runaway
+        assert s["median_ppl"] == pytest.approx(math.exp(3.0))
+        assert s["capped_ppl"] == pytest.approx(math.exp((999 * 3.0 + 50.0) / 1000))
+        assert s["runaway"] == pytest.approx(0.001)
+        assert s["max_nll"] == pytest.approx(5000.0)
+
+    def test_a_mean_past_float_range_has_no_perplexity(self):
+        assert da.robust_stats(torch.tensor([1e6]))["ppl"] is None
+
+    def test_an_ordinary_band_is_untouched(self):
+        nll = torch.tensor([1.0, 2.0, 3.0, 40.0])
+        s = da.robust_stats(nll)
+        assert s["ppl"] == s["capped_ppl"] == pytest.approx(nll.mean().exp().item())
+        assert s["runaway"] == 0.0
+
+    def test_non_finite_positions_count_as_runaways(self):
+        nll = torch.tensor([2.0, float("nan"), 3.0])
+        s = da.robust_stats(nll)
+        assert s["ppl"] == pytest.approx(math.exp(2.5))
+        assert s["runaway"] == pytest.approx(1 / 3)
+        assert s["capped_ppl"] == pytest.approx(math.exp((2.0 + 50.0 + 3.0) / 3))
+
+    def test_all_non_finite(self):
+        s = da.robust_stats(torch.tensor([float("nan")]))
+        assert s["ppl"] is None and s["median_ppl"] is None
+        assert s["runaway"] == 1.0
+
+
 class TestNllByContext:
     def test_buckets_by_rows_of_context(self):
         width, L = 4, 16
