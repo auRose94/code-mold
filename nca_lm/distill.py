@@ -1,0 +1,379 @@
+"""Distil a tiered conversation set from the local teacher.
+
+Three stages, each resumable through a journal:
+
+    questions   the teacher writes questions across a list of domains
+    answers     every question is answered at every tier: one sentence, two
+                or three, a paragraph, a thorough answer, the most complete
+                one the teacher can give
+    garden      each tier's question-answer pairs become a garden, so that
+                ``train.py --band-garden`` teaches band d on tier d
+
+The student never sees what named the tier. The length instruction reaches
+the teacher as a system message and is dropped from the student's document,
+so at generation time only the field's depth says how much to answer. The
+teacher's own effort dial (off, low, high, xhigh) is set to match.
+
+    python3 -m nca_lm.distill questions --out data/distill/questions.jsonl \\
+        --journal data/distill/questions.journal.jsonl
+    python3 -m nca_lm.distill answers --questions data/distill/questions.jsonl \\
+        --journal data/distill/answers.journal.jsonl --limit 2000
+    python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \\
+        --journal data/distill/answers.journal.jsonl \\
+        --tokenizer <the teacher's tokenizer.json> --out-dir data/distill/garden
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import sys
+from dataclasses import dataclass
+
+DOMAINS = (
+    "everyday science", "nature and animals", "the human body and health",
+    "technology and computers", "programming", "history", "geography",
+    "food and cooking", "mathematics and logic", "language and words",
+    "art and music", "games and play", "feelings and getting along with people",
+    "practical everyday advice", "space and astronomy", "sports and movement",
+    "travel and places", "money and everyday economics", "crafts and making things",
+    "philosophy for beginners", "books and stories", "music practice",
+    "plants and gardening", "weather and climate", "transport and how machines work",
+)
+
+QUESTION_PROMPT = (
+    "Write {n} clear, self-contained questions about {domain}, one per line, "
+    "no numbering, no answers. Mix easy questions a child could ask with "
+    "questions that need real explanation. Do not repeat a question.")
+
+
+@dataclass(frozen=True)
+class Tier:
+    band: int
+    name: str
+    instruction: str
+    min_words: int
+    max_words: int
+    max_tokens: int
+    thinking: bool = True
+    effort: str | None = None
+    min_sentences: int = 0
+    max_sentences: int = 0
+
+
+TIERS = (
+    Tier(8, "one-sentence",
+         "Answer in one sentence of at most 25 words.",
+         3, 40, 80, thinking=False, min_sentences=1, max_sentences=1),
+    Tier(16, "two-or-three-sentences",
+         "Answer in two or three sentences, at most 60 words.",
+         10, 80, 200, thinking=True, effort="low",
+         min_sentences=2, max_sentences=3),
+    Tier(32, "paragraph",
+         "Give a complete answer in one paragraph of about 80 to 150 words.",
+         50, 220, 500, thinking=True, effort="high"),
+    Tier(64, "thorough",
+         "Give a thorough answer of two to four paragraphs with at least one "
+         "concrete example.",
+         150, 500, 1100, thinking=True, effort="xhigh"),
+    Tier(128, "complete",
+         "Give the most complete answer you can: the main points, examples, "
+         "common misconceptions and caveats.",
+         350, 1000, 2200, thinking=True, effort="max"),
+)
+
+_REFUSAL = re.compile(
+    r"^(i('m| am)? (sorry|unable|not able)|i (can't|cannot|can not)|as an ai)\b",
+    re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.!?]+[\"')\]]*(?=\s|$)")
+_NUMBERED = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+")
+
+
+def word_count(text: str) -> int:
+    return len(text.split())
+
+
+def sentence_count(text: str) -> int:
+    """Sentence ends followed by a space or the end of the text. An
+    approximation, fooled by abbreviations: enough to tell one sentence
+    from three."""
+    return len(_SENTENCE_END.findall(text.strip()))
+
+
+def is_refusal(text: str) -> bool:
+    return bool(_REFUSAL.match(text.strip()))
+
+
+def parse_questions(text: str) -> list[str]:
+    """One question per line, as asked. Numbering, bullets and surrounding
+    quotes are dropped; blanks and repeats are not questions."""
+    out, seen = [], set()
+    for raw in text.splitlines():
+        line = _NUMBERED.sub("", raw.strip()).strip().strip('"').strip()
+        if not line or not line.endswith("?"):
+            continue
+        fingerprint = " ".join(line.lower().split())
+        if fingerprint not in seen:
+            seen.add(fingerprint)
+            out.append(line)
+    return out
+
+
+def grade(answer: str, tier: Tier) -> list[str]:
+    """Why an answer does not serve its tier; empty when it does."""
+    problems = []
+    words = word_count(answer)
+    if not answer.strip():
+        problems.append("empty")
+    if is_refusal(answer):
+        problems.append("refusal")
+    if words < tier.min_words:
+        problems.append(f"too short ({words} words, wants {tier.min_words})")
+    if words > tier.max_words:
+        problems.append(f"too long ({words} words, wants at most {tier.max_words})")
+    if tier.max_sentences:
+        sentences = sentence_count(answer)
+        if not tier.min_sentences <= sentences <= tier.max_sentences:
+            problems.append(f"{sentences} sentences, wants "
+                            f"{tier.min_sentences} to {tier.max_sentences}")
+    return problems
+
+
+def ladder_ok(answers: dict) -> bool:
+    """Each tier says more than the one before it."""
+    counts = [word_count(answers[t.name]) for t in TIERS if t.name in answers]
+    return len(counts) >= 2 and all(b > a for a, b in zip(counts, counts[1:]))
+
+
+def key(question_id: str, tier: Tier) -> str:
+    return f"{question_id}/{tier.name}"
+
+
+def best_answer(journal, question_id: str, tier: Tier) -> str | None:
+    """The tier's passing answer: the second try if it passed, else the first
+    if it did, else nothing."""
+    for suffix in ("/retry1", ""):
+        record = journal.get(key(question_id, tier) + suffix)
+        if record is not None and not grade(record["reply"]["text"], tier):
+            return record["reply"]["text"].strip()
+    return None
+
+
+def answers_for(journal, question_id: str, tiers) -> dict | None:
+    """``{tier name: answer}`` when every tier passed and each says more
+    than the one before; None otherwise."""
+    answers = {t.name: best_answer(journal, question_id, t) for t in tiers}
+    if any(answer is None for answer in answers.values()):
+        return None
+    return answers if ladder_ok(answers) else None
+
+
+def tiers_for(bands=None) -> list:
+    return [t for t in TIERS if not bands or t.band in bands]
+
+
+def load_questions(path: str) -> list[dict]:
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def write_questions(path: str, rows: list) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+# --- stage: questions -----------------------------------------------------
+
+
+def stage_questions(out: str, journal, model: str, per_domain: int = 30,
+                    limit: int | None = None, seed: int = 0, log=print, **kw) -> list:
+    """The teacher's questions, deduplicated across domains, as
+    ``{"id", "domain", "question"}`` rows."""
+    from nca_lm import teacher
+    log = log or (lambda *_: None)
+    rng = random.Random(seed)
+    domains = list(DOMAINS)
+    rng.shuffle(domains)
+    rows, seen = [], set()
+    for domain in domains:
+        if limit is not None and len(rows) >= limit:
+            break
+        reply = teacher.ask(
+            journal, f"questions/{domain}",
+            [{"role": "user",
+              "content": QUESTION_PROMPT.format(n=per_domain, domain=domain)}],
+            model=model, thinking=False, max_tokens=1200, temperature=0.9,
+            seed=seed, log=None, **kw)
+        found = parse_questions(reply.text)
+        if log:
+            log(f"questions/{domain}: {len(found)} questions")
+        for question in found:
+            fingerprint = " ".join(question.lower().split())
+            if fingerprint not in seen:
+                seen.add(fingerprint)
+                rows.append({"id": f"q{len(rows):06d}", "domain": domain,
+                             "question": question})
+    rows = rows[:limit] if limit is not None else rows
+    write_questions(out, rows)
+    log(f"questions: {len(rows)} from {len({r['domain'] for r in rows})} domains -> {out}")
+    return rows
+
+
+# --- stage: answers -------------------------------------------------------
+
+
+def stage_answers(questions_path: str, journal, model: str, bands=None,
+                  limit: int | None = None, log=print, ask=None, **kw) -> dict:
+    """Every question answered at every tier, written to the journal under
+    ``<question id>/<tier name>``.
+
+    A tier whose answer fails its grade is asked again, colder, under
+    ``/retry1``; if every tier passed but the answers do not grow from tier
+    to tier, all of them are asked again. A question is kept when, after
+    that, every tier passes and each says more than the last. A question
+    the journal already answers is not asked again.
+    """
+    from nca_lm import teacher
+    log = log or (lambda *_: None)
+    ask = ask or teacher.ask
+    tiers = tiers_for(bands)
+    rows = load_questions(questions_path)
+    rows = rows[:limit] if limit is not None else rows
+    kept, dropped, spent = 0, 0, 0
+    for n, row in enumerate(rows, 1):
+        question = [{"role": "user", "content": row["question"]}]
+
+        def request(tier: Tier, retry: bool):
+            messages = [{"role": "system", "content": tier.instruction}] + question
+            return ask(journal, key(row["id"], tier) + ("/retry1" if retry else ""),
+                       messages, model=model, thinking=tier.thinking,
+                       effort=tier.effort, max_tokens=tier.max_tokens,
+                       temperature=0.3 if retry else 0.7, log=None, **kw)
+
+        if answers_for(journal, row["id"], tiers):
+            kept += 1
+            continue
+        for tier in tiers:
+            spent += request(tier, retry=False).completion_tokens
+        if any(best_answer(journal, row["id"], t) is None for t in tiers):
+            again = [t for t in tiers if best_answer(journal, row["id"], t) is None]
+        else:
+            # every tier passed on its own and still do not grow together
+            again = [] if answers_for(journal, row["id"], tiers) else tiers
+        for tier in again:
+            spent += request(tier, retry=True).completion_tokens
+        if answers_for(journal, row["id"], tiers):
+            kept += 1
+        else:
+            dropped += 1
+        if log and (n % 20 == 0 or n == len(rows)):
+            log(f"answers: {n}/{len(rows)} questions, {kept} kept, {dropped} "
+                f"dropped, {spent:,} completion tokens asked this run")
+    log(f"answers: {kept} questions with every tier growing, {dropped} without")
+    return {"kept": kept, "dropped": dropped, "completion_tokens": spent}
+
+
+# --- stage: garden --------------------------------------------------------
+
+
+def stage_garden(journal, out_dir: str, tokenizer, questions_path: str,
+                 bands=None, holdout_share: float = 0.05, seed: int = 0,
+                 shard_tokens: int = 262144, log=print) -> dict:
+    """A garden per tier under ``out_dir``. The holdout is split by
+    question and the split is shared by every tier, so the same question is
+    never in one tier's training data and another's holdout."""
+    from nca_lm import chatml
+    from nca_lm.code_garden import ShardWriter
+    log = log or (lambda *_: None)
+    questions = {r["id"]: r["question"] for r in load_questions(questions_path)}
+    tiers = tiers_for(bands)
+    kept = [qid for qid in questions if answers_for(journal, qid, tiers)]
+    rng = random.Random(seed)
+    rng.shuffle(kept)
+    n_hold = max(1, round(len(kept) * holdout_share))
+    holdout, train = kept[:n_hold], kept[n_hold:]
+
+    def document(question_id: str, tier: Tier) -> list:
+        answer = best_answer(journal, question_id, tier)
+        return chatml.turn_ids(
+            [{"role": "user", "content": questions[question_id]},
+             {"role": "assistant", "content": answer}], tokenizer)
+
+    os.makedirs(out_dir, exist_ok=True)
+    tokenizer.save(os.path.join(out_dir, "tokenizer.json"))
+    gardens = {}
+    for tier in tiers:
+        info = {}
+        for part, ids in (("train", train), ("holdout", holdout)):
+            directory = os.path.join(out_dir, f"tier{tier.band}") + (
+                "" if part == "train" else "/holdout")
+            writer = ShardWriter(directory, shard_tokens)
+            for question_id in ids:
+                writer.add(document(question_id, tier))
+            writer.close()
+            info[part] = {"dir": directory, "shards": writer.n_shards,
+                          "tokens": writer.total, "questions": len(ids)}
+            log(f"tier {tier.band} {part}: {writer.total:,} tokens in "
+                f"{writer.n_shards} shards ({len(ids)} questions)")
+        gardens[str(tier.band)] = info
+    manifest = {
+        "tiers": {str(t.band): {"name": t.name, "instruction": t.instruction,
+                                "effort": t.effort, "thinking": t.thinking}
+                  for t in tiers},
+        "questions": {"train": len(train), "holdout": len(holdout)},
+        "gardens": gardens, "seed": seed, "holdout_questions": holdout,
+    }
+    with open(os.path.join(out_dir, "garden.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
+    return manifest
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="stage", required=True)
+    q = sub.add_parser("questions")
+    q.add_argument("--out", required=True)
+    q.add_argument("--journal", required=True)
+    q.add_argument("--model", default="Qwen4-35B-A3B-UD-Q4_K_XL-Loom")
+    q.add_argument("--per-domain", type=int, default=30)
+    q.add_argument("--limit", type=int, default=None)
+    q.add_argument("--seed", type=int, default=0)
+    a = sub.add_parser("answers")
+    a.add_argument("--questions", required=True)
+    a.add_argument("--journal", required=True)
+    a.add_argument("--model", default="Qwen4-35B-A3B-UD-Q4_K_XL-Loom")
+    a.add_argument("--bands", default=None, help="e.g. 8,16,32")
+    a.add_argument("--limit", type=int, default=None)
+    g = sub.add_parser("garden")
+    g.add_argument("--journal", required=True)
+    g.add_argument("--questions", required=True)
+    g.add_argument("--tokenizer", required=True)
+    g.add_argument("--out-dir", required=True)
+    g.add_argument("--bands", default=None)
+    g.add_argument("--holdout-share", type=float, default=0.05)
+    g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--shard-tokens", type=int, default=262144)
+    args = ap.parse_args()
+
+    from nca_lm import teacher
+    bands = ([int(b) for b in args.bands.split(",")] if args.bands else None)
+    if args.stage == "questions":
+        stage_questions(args.out, teacher.Journal(args.journal), args.model,
+                        per_domain=args.per_domain, limit=args.limit, seed=args.seed)
+    elif args.stage == "answers":
+        stage_answers(args.questions, teacher.Journal(args.journal), args.model,
+                      bands=bands, limit=args.limit)
+    else:
+        from tokenizers import Tokenizer
+        stage_garden(teacher.Journal(args.journal), args.out_dir,
+                     Tokenizer.from_file(args.tokenizer), args.questions,
+                     bands=bands, holdout_share=args.holdout_share,
+                     seed=args.seed, shard_tokens=args.shard_tokens)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
