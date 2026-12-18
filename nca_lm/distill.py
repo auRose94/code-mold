@@ -22,8 +22,7 @@ answering, and runs past the budget.
     python3 -m nca_lm.distill answers --questions data/distill/questions.jsonl \\
         --journal data/distill/answers.journal.jsonl --limit 2000
     python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \\
-        --journal data/distill/answers.journal.jsonl \\
-        --tokenizer <the teacher's tokenizer.json> --out-dir data/distill/garden
+        --journal data/distill/answers.journal.jsonl --out-dir data/distill/garden
 """
 
 import argparse
@@ -358,6 +357,36 @@ def stage_garden(journal, out_dir: str, tokenizer, questions_path: str,
     return manifest
 
 
+def student_tokenizer(journal, questions_path: str, bands=None,
+                      vocab: int = 32768, log=print):
+    """The student's own tokenizer: a byte-level BPE of ``vocab`` tokens
+    trained on the garden it will read, with the ChatML markers as single
+    tokens.
+
+    Not the teacher's vocabulary: its 248,077 tokens read prose at 4.47
+    bytes a token but spend 127M parameters on embedding and readout at
+    D=256, where 32K spends 17M. Saved beside the gardens by
+    ``stage_garden``, and read the same by ``chat.py --style chatml``.
+    """
+    from nca_lm import chatml
+    from nca_lm.data import SPECIAL_TOKENS, train_tokenizer
+    log = log or (lambda *_: None)
+    questions = {r["id"]: r["question"] for r in load_questions(questions_path)}
+    tiers = tiers_for(bands)
+    kept = [qid for qid in questions if answers_for(journal, qid, tiers)]
+    texts = [chatml.render([{"role": "user", "content": questions[qid]},
+                            {"role": "assistant",
+                             "content": best_answer(journal, qid, tier)}])
+             for qid in kept for tier in tiers]
+    tokenizer = train_tokenizer("\n\n".join(texts), vocab_size=vocab,
+                                special_tokens=(*SPECIAL_TOKENS, chatml.START,
+                                                 chatml.END),
+                                prefix_space=False)
+    log(f"student tokenizer: {tokenizer.get_vocab_size():,} tokens trained on "
+        f"{len(texts):,} documents")
+    return tokenizer
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="stage", required=True)
@@ -377,7 +406,10 @@ def main():
     g = sub.add_parser("garden")
     g.add_argument("--journal", required=True)
     g.add_argument("--questions", required=True)
-    g.add_argument("--tokenizer", required=True)
+    g.add_argument("--tokenizer", default=None,
+                   help="an existing tokenizer.json (default: train the "
+                        "student's own, --vocab tokens, on the garden)")
+    g.add_argument("--vocab", type=int, default=32768)
     g.add_argument("--out-dir", required=True)
     g.add_argument("--bands", default=None)
     g.add_argument("--holdout-share", type=float, default=0.05)
@@ -395,9 +427,13 @@ def main():
         stage_answers(args.questions, teacher.Journal(args.journal), args.model,
                       bands=bands, limit=args.limit)
     else:
-        from tokenizers import Tokenizer
-        stage_garden(teacher.Journal(args.journal), args.out_dir,
-                     Tokenizer.from_file(args.tokenizer), args.questions,
+        journal = teacher.Journal(args.journal)
+        if args.tokenizer:
+            from tokenizers import Tokenizer
+            tokenizer = Tokenizer.from_file(args.tokenizer)
+        else:
+            tokenizer = student_tokenizer(journal, args.questions, bands, args.vocab)
+        stage_garden(journal, args.out_dir, tokenizer, args.questions,
                      bands=bands, holdout_share=args.holdout_share,
                      seed=args.seed, shard_tokens=args.shard_tokens)
     return 0

@@ -195,3 +195,40 @@ def test_garden_one_per_tier_with_the_holdout_split_by_question(tmp_path):
     assert "<think></think>" in text and "Reasoning effort" not in text
     with open(os.path.join(out, "garden.json")) as f:
         assert json.load(f)["tiers"]["8"]["name"] == "one-sentence"
+
+
+def test_the_students_own_tokenizer_reads_the_garden_as_the_driver_will(tmp_path):
+    from nca_lm import chatml
+    from nca_lm.conversation import render as driver_render
+    path = _questions(tmp_path)
+    journal = teacher.Journal(str(tmp_path / "answers.jsonl"))
+    distill.stage_answers(path, journal, model="m", log=None, ask=_Scripted({}))
+    tok = distill.student_tokenizer(journal, path, log=None)
+    # the markers are single tokens, and the vocabulary was learned from the
+    # kept answers (more than the bytes and the markers)
+    for marker in (chatml.START, chatml.END, "<|eos|>"):
+        assert tok.token_to_id(marker) is not None
+        assert len(tok.encode(marker, add_special_tokens=False).ids) == 1
+    assert tok.get_vocab_size() > 256 + 5
+    assert chatml.stop_ids(tok) == [tok.token_to_id(chatml.END),
+                                    tok.token_to_id("<|eos|>")]
+    messages = [{"role": "user", "content": "Why is the sky blue?"},
+                {"role": "assistant", "content": "word " * 40}]
+    # the garden's whole-document ids are what the chat driver renders
+    # message by message, opening included
+    whole = chatml.turn_ids(messages, tok, add_generation_prompt=True)
+    assert whole == driver_render(messages, tok, style="chatml")
+    # and they decode back to their own bytes: the byte level's prefix
+    # space would put an invented one after every marker
+    assert tok.decode(whole, skip_special_tokens=False) == chatml.render(
+        messages, add_generation_prompt=True)
+
+
+def test_a_tokenizer_may_keep_the_default_behaviour_and_open_with_its_own_specials(tmp_path):
+    from nca_lm.data import SPECIAL_TOKENS, train_tokenizer
+    plain = train_tokenizer("some text to tokenise " * 5, vocab_size=280)
+    assert plain.token_to_id("<|eos|>") is not None
+    opened = train_tokenizer("some text to tokenise " * 5, vocab_size=280,
+                             special_tokens=(*SPECIAL_TOKENS, "<|x|>"))
+    assert opened.token_to_id("<|x|>") is not None
+    assert opened.get_vocab_size() >= plain.get_vocab_size()

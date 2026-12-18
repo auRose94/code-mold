@@ -285,10 +285,12 @@ python3 -m nca_lm.distill questions --out data/distill/questions.jsonl \
 python3 -m nca_lm.distill answers --questions data/distill/questions.jsonl \
     --journal data/distill/answers.journal.jsonl --limit 400
 python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \
-    --journal data/distill/answers.journal.jsonl \
-    --tokenizer data/distill/tokenizer.json --out-dir data/distill/garden
-python3 train.py --arch field2d-attn-jev --clock 128 --clock-read \
-    --band-garden 8=data/distill/garden/8 --band-garden 16=... --multi-depth 8,16,32,64,128
+    --journal data/distill/answers.journal.jsonl --vocab 32768 \
+    --out-dir data/distill/garden
+python3 train.py --tokenizer data/distill/garden/tokenizer.json \
+    --band-garden 8=data/distill/garden/tier8 --band-garden 16=data/distill/garden/tier16 \
+    --band-garden 32=data/distill/garden/tier32 --band-garden 64=data/distill/garden/tier64 \
+    --band-garden 128=data/distill/garden/tier128 --multi-depth 8,16,32,64,128 ...
 ```
 
 The teacher writes questions across 25 domains, answers each at five
@@ -300,6 +302,12 @@ names the effort, which would name the tier). A tier's answer only serves
 when it was asked for the tier as defined now, ended on its own, and passes
 its grade; a question is kept when every tier passes and each says more
 than the last.
+
+The student then gets a vocabulary of its own (`--vocab`, 32K by default):
+the garden stage trains a byte-level BPE on the documents it just built,
+with the ChatML markers as single tokens, and saves it beside them. Not
+the teacher's 248K: it reads prose at 4.47 bytes a token, but its embedding
+and readout are 127M parameters at D=256, where 32K is 17M.
 
 What the pilot on twelve questions taught, per tier:
 
@@ -658,7 +666,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 628 unit tests across all of the above, including an
+- `nca_lm/tests/` — 630 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 

@@ -87,20 +87,30 @@ def download_corpus(path: str | None = None, force: bool = False) -> str:
     return text
 
 
+SPECIAL_TOKENS = ("<|unk|>", "<|bos|>", "<|eos|>")
+
+
 def train_tokenizer(text: str, vocab_size: int = 4096,
-                    path: str | None = None) -> Tokenizer:
+                    path: str | None = None,
+                    special_tokens=SPECIAL_TOKENS,
+                    prefix_space: bool = True) -> Tokenizer:
     """Train a byte-level BPE tokenizer on the corpus.
 
     Every byte is in the alphabet from the start: without this the trainer
     keeps only the bytes the sample happens to contain, and anything else
     (rare symbols, emoji) silently decodes through <|unk|>.
+
+    ``special_tokens`` opens the vocabulary. ``prefix_space`` is the byte
+    level's: on, every stretch of text starts with a space token. Turn it
+    off for a text cut into pieces by special tokens (ChatML), where each
+    piece would otherwise start with one.
     """
     tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel()
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=prefix_space)
     tok.decoder = decoders.ByteLevel()  # turn 'Ġ' back into spaces on decode
     trainer = trainers.BpeTrainer(
-        vocab_size=max(vocab_size, 259), min_frequency=2,
-        special_tokens=["<|unk|>", "<|bos|>", "<|eos|>"],
+        vocab_size=max(vocab_size, 259 + len(special_tokens) - 3), min_frequency=2,
+        special_tokens=list(special_tokens),
         initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
         show_progress=False,
     )
