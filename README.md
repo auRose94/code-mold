@@ -177,6 +177,12 @@ Three pieces, all unit-tested and model-agnostic:
   answer against the facts relevant to its context, and `rlvr_step` mixes
   fact tasks with code tasks. The seed facts stand in for a set meant to be
   written with the teacher and approved by hand before a run leans on them.
+- **Calibration as food** (`rlvr_step(calibration_weight=…)`, a model with
+  decision heads): the verifier's verdict is also taught to the `right`
+  head, as a Brier score on the confidence the field stated while answering
+  — a confident wrong answer costs more than a diffident one. It is taught
+  even for a group the policy gradient has nothing to say about (every
+  reward already at the baseline).
 
 ## A routed rule
 
@@ -255,7 +261,9 @@ So at toy scale the dial is a direction, not a result. One sentence at T=8
 is solid; the second step is now about half right; the fourth is not there —
 T=32 ends on exactly four sentences 9% of the time and otherwise runs long.
 Each arm is one run of a seven-minute recipe, so differences of a few points
-between arms are not to be leaned on. On content: the corpus has 744 distinct
+between arms are not to be leaned on. With the decision heads on and the same
+recipe, T=16 landed on exactly two sentences 26.5% of the time: the heads did
+not help the dial in that run. On content: the corpus has 744 distinct
 wordings and all of them appear in training (the holdout holds out
 question-and-sampled-items pairs, not wordings), and the field still answers
 "name things that are salty" with a sentence about something else.
@@ -650,7 +658,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 624 unit tests across all of the above, including an
+- `nca_lm/tests/` — 628 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
@@ -715,9 +723,10 @@ when it is likely to be wrong.
   policies on the synthetic corpus; the open parts are a stop the deep band
   can hit after exactly its k-th sentence, and content. The distilled tiers
   (`nca_lm.distill`) are the place to test both.
-- **Food for calibrated rightness.** The `right` head is a measured,
-  calibrated signal; the reward has not used it yet (a confident wrong
-  answer should cost more than a diffident one).
+- **Food for calibrated rightness, above toy scale.** `rlvr_step` can score
+  the field's stated confidence against the verifier's verdict, and the
+  `right` head is a measured, calibrated signal; the two have only met in a
+  unit test.
 - **Give the depth bands different jobs.** Train multi-band on sequences
   longer than the shallow band can span, so that more steps can buy reach.
 - **Distill at scale.** 300 Qwen pairs is a demonstration, not a corpus;
