@@ -7,8 +7,8 @@ import torch.nn.functional as F
 
 from nca_lm.model_2d import NCA2D_LM
 from nca_lm.model_4d_attn import NCA4DAttn_LM
-from train import (DEPTH_CAPABLE, band_ppl_str, band_step, band_weights,
-                   parse_depths)
+from train import (DEPTH_CAPABLE, RUNAWAY_NATS, band_ppl_str, band_step,
+                   band_weights, parse_depths, token_loss)
 
 
 def small4d(**kw):
@@ -103,6 +103,27 @@ class TestParseDepthsAndWeights:
         assert band_ppl_str([8, 16], [math.log(50.0), math.log(49.5)]) == "T8:50.0  T16:49.5"
         assert band_ppl_str([None], [math.log(40.0)]) == "T*:40.0"
         assert band_ppl_str([8], [100.0]) == f"T8:{math.exp(20):.1f}"  # capped, no overflow
+
+    def test_token_loss_matches_cross_entropy_without_a_clamp(self):
+        logits, y = torch.randn(2, 6, 5), torch.randint(0, 5, (2, 6))
+        assert torch.allclose(token_loss(logits, y),
+                              F.cross_entropy(logits.reshape(-1, 5), y.reshape(-1)))
+
+    def test_clamp_turns_a_runaway_position_into_no_gradient(self):
+        # One runaway position among a hundred: unclamped it is the loss.
+        logits = torch.zeros(1, 100, 4)
+        y = torch.zeros(1, 100, dtype=torch.long)
+        logits[0, 7, 0] = -1000.0
+        # Position 7: 1000 + ln(3) nats; the other 99: ln(4) each.
+        runaway = 1000.0 + math.log(3.0)
+        assert token_loss(logits, y).item() == pytest.approx((99 * math.log(4) + runaway) / 100)
+        expected = (99 * math.log(4) + 20.0) / 100
+        assert token_loss(logits, y, 20.0).item() == pytest.approx(expected)
+
+        logits.requires_grad_(True)
+        token_loss(logits, y, 20.0).backward()
+        assert logits.grad[0, 7].abs().sum() == 0          # the runaway: silent
+        assert logits.grad[0, :7].abs().sum() > 0          # the rest: as before
 
 
 def grads_of(model, x, y, steps):

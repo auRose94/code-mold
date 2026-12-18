@@ -49,6 +49,10 @@ def marker_path_for(arch: str) -> str:
 # Arches whose forward accepts a ``steps`` override (multi-band capable).
 DEPTH_CAPABLE = ("field2d", "field2d-attn", "field3d-attn", "field4d-attn")
 
+# A held-out position loss above this (nats) is a cell running away, not a
+# hard token: settled fields fail at depth on a few of them, at 1e6 and up.
+RUNAWAY_NATS = 50.0
+
 
 def parse_depths(spec: str | None) -> list:
     """'8,16,32' -> [8, 16, 32]; None -> [None], the model's own depth."""
@@ -80,8 +84,23 @@ def band_ppl_str(depths: list, losses: list) -> str:
         for d, v in zip(depths, losses))
 
 
+def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0) -> torch.Tensor:
+    """Mean next-token loss; with ``clamp`` (nats) no position counts for more.
+
+    A settled field fails at depth on a few hundredths of a percent of
+    positions, and their losses run to 1e10. Unclamped, those few positions
+    are the whole gradient of a deep band; clamped, the band trains on the
+    positions it can actually learn. Clamped positions get no gradient,
+    which also makes deep anchors self-delaying for a field that is still
+    explosive there: they stay silent until the shallow bands have settled it.
+    """
+    nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                          reduction="none")
+    return nll.clamp(max=clamp).mean() if clamp > 0 else nll.mean()
+
+
 def band_step(model, x, y, depths: list, weights, rng: "random.Random",
-              bf16: bool = False) -> float:
+              bf16: bool = False, clamp: float = 0.0) -> float:
     """One optimizer step's forward and backward. Returns the loss value.
 
     Call ``optimizer.zero_grad()`` first and ``optimizer.step()`` after.
@@ -89,13 +108,14 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     None, every band is anchored every step and each band's graph is freed
     as soon as it has backpropagated (peak memory: one band, not all of
     them). With weights, one band is drawn per step, so the expected cost
-    is sum_i p_i * T_i rather than sum_i T_i.
+    is sum_i p_i * T_i rather than sum_i T_i. ``clamp`` caps what one
+    position may contribute to a band's loss (see ``token_loss``).
     """
     ctx = (torch.autocast("cuda", dtype=torch.bfloat16)
            if bf16 else contextlib.nullcontext())
     if depths == [None]:
         with ctx:
-            loss = F.cross_entropy(model(x).flatten(0, 1), y.reshape(-1))
+            loss = token_loss(model(x), y, clamp)
         loss.backward()
         return loss.item()
     chosen = ([depths[rng.choices(range(len(depths)), weights)[0]]]
@@ -103,9 +123,7 @@ def band_step(model, x, y, depths: list, weights, rng: "random.Random",
     total = 0.0
     for d in chosen:
         with ctx:
-            logits = model(x, steps=d)
-            part = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
-                                   y.reshape(-1)) / len(chosen)
+            part = token_loss(model(x, steps=d), y, clamp) / len(chosen)
         part.backward()
         total += part.item()
     return total
@@ -255,26 +273,45 @@ def train(args):
                  else "every band every step"))
 
     @torch.no_grad()
-    def evaluate(steps=None, max_batches=None, loader=None) -> float:
-        """Mean held-out loss at one depth.
+    def evaluate(steps=None, max_batches=None, loader=None) -> dict:
+        """Held-out statistics at one depth.
 
-        ``max_batches`` stops after that many batches of ``loader``: the
-        cheap learning-curve points. The epoch-end score uses all of ``vdl``.
+        ``loss`` is the mean. ``capped`` is the mean with no position
+        counting for more than ``RUNAWAY`` nats, and ``runaway`` is the
+        share of positions beyond it: a settled field fails at depth on a
+        few hundredths of a percent of positions whose losses reach 1e10,
+        and the mean alone reports nothing else. ``max_batches`` stops
+        after that many batches of ``loader`` (the cheap learning-curve
+        points); the epoch-end score uses all of ``vdl``.
         """
         model.eval()
-        total, n = 0.0, 0
+        total, capped, hot, n = 0.0, 0.0, 0, 0
         for i, (x, y) in enumerate(vdl if loader is None else loader):
             if max_batches is not None and i >= max_batches:
                 break
             x, y = x.to(device), y.to(device)
             kw = {"steps": steps} if steps is not None else {}
             logits = model(x, **kw)
-            loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)), y.reshape(-1))
-            total += loss.item() * len(x)
-            n += len(x)
+            nll = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                  y.reshape(-1), reduction="none")
+            total += nll.sum().item()
+            capped += nll.clamp(max=RUNAWAY_NATS).sum().item()
+            hot += int((nll > RUNAWAY_NATS).sum())
+            n += nll.numel()
         model.train()
-        return total / max(n, 1)
+        n = max(n, 1)
+        return {"loss": total / n, "capped": capped / n, "runaway": hot / n}
+
+    def report(label: str, results: list, suffix: str = "") -> None:
+        """The mean per band, then (for bands) the capped mean and the share
+        of positions that ran away at each band."""
+        print(f"{label}val {band_ppl_str(depth_list, [r['loss'] for r in results])}"
+              f"{suffix}", flush=True)
+        if len(depth_list) > 1:
+            runaway = "  ".join(f"{r['runaway']:.3%}" for r in results)
+            print(f"{' ' * len(label)}capped val "
+                  f"{band_ppl_str(depth_list, [r['capped'] for r in results])}"
+                  f"  runaway {runaway}", flush=True)
 
     def head_loader():
         """The same random subset of the holdout every time: a head of the
@@ -459,7 +496,7 @@ def train(args):
             # Single band, every band each step, or one sampled band — the
             # same weights must stay coherent wherever they are anchored.
             loss = band_step(model, x, y, depth_list, band_probs, band_rng,
-                             bf16=bf16_enabled)
+                             bf16=bf16_enabled, clamp=args.band_loss_clamp)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
@@ -490,17 +527,15 @@ def train(args):
                              if args.eval_windows else None)
                 mid = [evaluate(d, n_batches, head_loader() if n_batches else None)
                        for d in depth_list]
-                print(f"  eval step {step:>6}  val "
-                      f"{band_ppl_str(depth_list, mid)}  ({time.time()-t0:.0f}s)",
-                      flush=True)
+                report(f"  eval step {step:>6}  ", mid, f"  ({time.time()-t0:.0f}s)")
 
         epoch_loss = total_loss / max(len(dl), 1)
         steps_into_epoch = 0
-        val_losses = [evaluate(d) for d in depth_list]
+        vals = [evaluate(d) for d in depth_list]
+        val_losses = [v["loss"] for v in vals]
         val_loss = sum(val_losses) / len(val_losses)
-        print(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f}  "
-              f"val {band_ppl_str(depth_list, val_losses)}  ({time.time()-t0:.0f}s)",
-              flush=True)
+        report(f"epoch {epoch+1}/{args.epochs}  train loss {epoch_loss:.4f} ", vals,
+               f"  ({time.time()-t0:.0f}s)")
 
         # Early stopping + best-checkpoint tracking (best_state on CPU).
         if val_loss < best_val - 1e-4:
@@ -607,6 +642,10 @@ if __name__ == "__main__":
                    help="start the rule as the identity map (last layer zero): "
                         "an untrained field grows 1.47x per step, which overflows "
                         "a 128-step band before the first epoch ends")
+    p.add_argument("--band-loss-clamp", type=float, default=0.0,
+                   help="cap on what one position may add to a band's loss, in "
+                        "nats (0=off). Deep bands otherwise consist of a few "
+                        "runaway positions whose losses reach 1e10.")
     p.add_argument("--multi-depth", type=str, default=None,
                    help="comma-separated settling depths to anchor, e.g. "
                         "8,16,32 (depth-capable arches only)")
