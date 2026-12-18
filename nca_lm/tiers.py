@@ -163,6 +163,18 @@ def write_garden(texts: list, tokenizer, out_dir: str, shard_tokens: int,
     return info
 
 
+def split_prompts(prompts: int, seed: int,
+                  holdout_share: float = 0.05) -> tuple[list, list]:
+    """The corpus's ``(holdout, train)`` prompts, in its order, from its
+    seed: the same call that made the corpus, so a training prompt can be
+    told back exactly, and never turns up in a holdout."""
+    rng = random.Random(seed)
+    all_prompts = make_prompts(rng, prompts)
+    rng.shuffle(all_prompts)
+    n_hold = max(1, round(prompts * holdout_share))
+    return all_prompts[:n_hold], all_prompts[n_hold:]
+
+
 def build(out_dir: str, prompts: int, seed: int, vocab: int = 512,
           shard_tokens: int = 65536, holdout_share: float = 0.05,
           tiers=TIERS, log=print) -> dict:
@@ -172,11 +184,7 @@ def build(out_dir: str, prompts: int, seed: int, vocab: int = 512,
     in one tier's training data and another's holdout.
     """
     from nca_lm.data import train_tokenizer
-    rng = random.Random(seed)
-    all_prompts = make_prompts(rng, prompts)
-    rng.shuffle(all_prompts)
-    n_hold = max(1, round(prompts * holdout_share))
-    holdout, train = all_prompts[:n_hold], all_prompts[n_hold:]
+    holdout, train = split_prompts(prompts, seed, holdout_share)
 
     os.makedirs(out_dir, exist_ok=True)
     tok_path = os.path.join(out_dir, "tokenizer.json")

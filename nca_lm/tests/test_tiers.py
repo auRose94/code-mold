@@ -70,6 +70,15 @@ def test_build_writes_a_garden_per_tier(tmp_path):
         assert json.load(f)["prompts"] == m["prompts"]
     holdout = tiers.load_prompts(os.path.join(out, "holdout_prompts.jsonl"))
     assert len(holdout) == m["prompts"]["holdout"]
+    # The split is told back from the seed, so a training prompt can be
+    # named. It holds out (question, sampled items) pairs: a wording is
+    # asked by many names and answered with another sample of items, so
+    # the words alone are never unseen.
+    told_holdout, told_train = tiers.split_prompts(120, 0)
+    assert [p["prompt"] for p in told_holdout] == [p["prompt"] for p in holdout]
+    assert len(told_train) == m["prompts"]["train"]
+    assert not {(p["prompt"], tuple(p["items"])) for p in told_train} \
+        & {(p["prompt"], tuple(p["items"])) for p in holdout}
     # reloaded prompts answer at every tier, with integer tier keys
     assert sorted(holdout[0]["answers"]) == list(tiers.TIERS)
 

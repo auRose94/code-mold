@@ -1,13 +1,17 @@
 """Does the depth alone choose how much the field says?
 
-For each held-out prompt of the tier corpus, an answer is generated
-greedily at every band, and its sentence count is read as a tier. Nothing in
-the prompt names the tier, so a field that learned the dial says one
-sentence at the band taught on tier 1, two at the band taught on tier 2,
-and four at the band taught on tier 4. Also reports each band's capped
-perplexity on every tier's holdout: whether a band reads its own tier best.
+For each prompt of the tier corpus, an answer is generated greedily at
+every band, and its sentence count is read as a tier. Nothing in the prompt
+names the tier, so a field that learned the dial says one sentence at the
+band taught on tier 1, two at the band taught on tier 2, and four at the
+band taught on tier 4. The prompts are held out by default (``--split
+train`` asks the ones the field was taught: what it memorised, as against
+what it generalised). Also reports each band's capped perplexity on every
+tier's holdout: whether a band reads its own tier best.
 
     python3 -m nca_lm.tier_probe data/tiers/model-clock.pt --garden data/tiers
+    python3 -m nca_lm.tier_probe data/tiers/model-clock.pt --garden data/tiers \\
+        --split train --json data/tiers/probe-clock-train.json
 """
 
 import argparse
@@ -68,22 +72,14 @@ def dial_accuracy(matrix: list, expected: list) -> float:
 
 @torch.no_grad()
 def answer_at(model, tokenizer, prompt: str, depth: int, max_new: int) -> str:
-    """The field's greedy answer at ``depth`` settling steps, cut at the end
-    token. Depth is set through ``n_steps``, which is what the generator's
-    cached trajectories settle to."""
+    """The field's greedy answer at ``depth`` settling steps (the
+    generator's ``steps`` dial), ended at the end token and cut there."""
     ids = tokenizer.encode(prompt, add_special_tokens=False).ids
     eos = tokenizer.token_to_id("<|eos|>")
-    was = model.n_steps
-    model.n_steps = depth
-    try:
-        out = model.generate(torch.tensor([ids]), max_new_tokens=max_new,
-                             temperature=0.0, top_k=None, repetition_penalty=1.0,
-                             seed=0)[0, len(ids):].tolist()
-    finally:
-        model.n_steps = was
-    if eos in out:
-        out = out[:out.index(eos)]
-    return tokenizer.decode(out)
+    out = model.generate(torch.tensor([ids]), max_new_tokens=max_new,
+                         temperature=0.0, top_k=None, repetition_penalty=1.0,
+                         seed=0, steps=depth, stop_ids=[eos])[0, len(ids):].tolist()
+    return tokenizer.decode(out[:out.index(eos)] if eos in out else out)
 
 
 @torch.no_grad()
@@ -110,6 +106,18 @@ def holdout_windows(garden: str, tier: int, seq_len: int, n: int) -> list:
     return [(ds[i][0].tolist(), ds[i][1].tolist()) for i in range(0, len(ds), step)][:n]
 
 
+def training_prompts(garden: str) -> list:
+    """The corpus's training prompts, told back from its manifest: what
+    the field was taught, where the holdout shows what it generalised."""
+    from nca_lm import tiers as corpus
+    with open(os.path.join(garden, "tiers.json")) as f:
+        manifest = json.load(f)
+    counts = manifest["prompts"]
+    total = counts["train"] + counts["holdout"]
+    return corpus.split_prompts(total, manifest["seed"],
+                                counts["holdout"] / total)[1]
+
+
 def table(title: str, matrix: list, rows, cols, cell=str) -> None:
     print(f"{title}")
     print(f"{'band':>6} | " + " ".join(f"{c:>8}" for c in cols))
@@ -129,6 +137,10 @@ def main():
     ap.add_argument("--seq-len", type=int, default=256)
     ap.add_argument("--windows", type=int, default=48)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--split", choices=("holdout", "train"), default="holdout",
+                    help="held-out prompts (default), or the training prompts "
+                         "told back from the corpus's seed: what the field "
+                         "was taught, as against what it generalised")
     ap.add_argument("--json", default=None, help="write the report to this file")
     args = ap.parse_args()
 
@@ -139,11 +151,15 @@ def main():
                                   tokenizer_path=tokenizer_path)
     mapping = parse_map(args.map)
     tiers = sorted(mapping.values())
-    prompts = corpus.load_prompts(os.path.join(args.garden, "holdout_prompts.jsonl"))
+    if args.split == "train":
+        prompts, which = training_prompts(args.garden), "training prompts"
+    else:
+        prompts = corpus.load_prompts(os.path.join(args.garden, "holdout_prompts.jsonl"))
+        which = "held-out prompts"
     step = max(1, len(prompts) // args.prompts)
     prompts = prompts[::step][:args.prompts]
     print(f"{model.arch}, clock {'yes' if getattr(model, 'clock', None) is not None else 'no'},"
-          f" {len(prompts)} held-out prompts, {args.device}")
+          f" {len(prompts)} {which}, {args.device}")
 
     pairs, counts, exact = [], {b: [] for b in args.bands}, {b: 0 for b in args.bands}
     for p in prompts:
@@ -192,6 +208,7 @@ def main():
     if args.json:
         with open(args.json, "w") as f:
             json.dump({"model": args.model, "map": mapping, "prompts": len(prompts),
+                       "split": args.split,
                        "sentences": {str(b): counts[b] for b in args.bands},
                        "confusion": matrix, "tiers": tiers,
                        "dial_accuracy": dial_accuracy(matrix, taught),
