@@ -324,6 +324,11 @@ def test_the_dial_asks_each_question_at_every_depth_and_grades_it(tmp_path):
             str(tmp_path / "elsewhere.jsonl")), generate=generate, log=None)
 
 
+NILE = {"id": "geo-nile", "domain": "geography",
+        "statement": "The Nile flows through Egypt.",
+        "question": "Which country does the Nile flow through?",
+        "accept": ["Egypt", "the Arab Republic of Egypt"], "reject": ["Kenya"]}
+
 MOON = {"id": "space-moon", "domain": "space and astronomy",
         "statement": "The Moon is Earth's only natural satellite.",
         "question": "What is Earth's only natural satellite?",
@@ -336,12 +341,20 @@ def test_a_proposed_fact_has_to_hold_together_before_it_is_put_to_rose():
     fact, problems, trimmed = distill.check_fact(MOON)
     assert fact is not None and problems == [] and trimmed == []
     assert fact.id == "space-moon" and fact.reject == ["Mars", "Venus"]
-    # every accepted form is in the statement it vouches for, and the
-    # verifier reads the statement as food for its own question
-    _, problems, _ = distill.check_fact(MOON | {"accept": ["Luna"]})
-    assert problems == ["the statement itself is bland for its question",
-                        "accepted form 'Luna' is not in the statement"]
-    # no rejected form is in the statement
+    # an accepted form the statement does not vouch for is trimmed, and
+    # with it one that only repeats the question's words
+    fact, problems, trimmed = distill.check_fact(
+        MOON | {"accept": ["Moon", "Luna", "natural satellite"]})
+    assert fact is not None and problems == [] and fact.accept == ["Moon"]
+    assert trimmed == ["accepted form 'Luna' is not in the statement",
+                       "accepted form 'natural satellite' only repeats the question"]
+    # a fact left with nothing accepted is refused
+    assert distill.check_fact(MOON | {"accept": ["Luna"]})[:2] == \
+        (None, ["no accepted form is left in the statement"])
+    # a bare statement, accepted form trimmed away by nothing, reads as
+    # food: a fact is always relevant to its own question
+    assert distill.check_fact(MOON | {"question": "Why is the sky blue?"})[0] is not None
+    # and no rejected form may be in the statement
     problems = distill.check_fact(MOON | {"reject": ["Earth's only natural satellite"]})[1]
     assert problems[0] == "the statement itself is salt for its question"
     assert problems[1].startswith("rejected form ") and problems[1].endswith(" is in the statement")
@@ -366,7 +379,8 @@ def test_proposed_facts_are_kept_once_and_the_rest_is_written_down(tmp_path, mon
     twice = MOON | {"id": "space-moon-again"}
     lines = [json.dumps(MOON), "```", "not json at all",
              json.dumps(bones), json.dumps(twice),
-             json.dumps(MOON | {"id": "space-luna", "accept": ["Luna"]})]
+             json.dumps(MOON | {"id": "space-luna", "accept": ["Luna"]}),
+             json.dumps(NILE)]
     calls = []
 
     def chat(messages, **kw):
@@ -379,17 +393,21 @@ def test_proposed_facts_are_kept_once_and_the_rest_is_written_down(tmp_path, mon
     report = distill.stage_facts(out, journal, "m", seed=0, log=None,
                                  domains=["space and astronomy", "history"])
     assert calls == [0, 0]  # asked once a domain
-    assert [f.id for f in report["kept"]] == ["space-moon", "body-bones"]
-    assert [f.domain for f in report["kept"]] == ["space and astronomy"] * 2
+    assert [f.id for f in report["kept"]] == ["space-moon", "body-bones", "geo-nile"]
+    assert [f.domain for f in report["kept"]] == ["space and astronomy"] * 3
     # the second domain was handed the same lines: repeats are refused
     assert [d["problems"] for d in report["dropped"][:2]] == [
         ["the statement is already proposed"],
-        ["the statement itself is bland for its question",
-         "accepted form 'Luna' is not in the statement"]]
-    assert len(report["dropped"]) == 6  # the same three refused again
-    assert [f.id for f in truth.load_facts(out)] == ["space-moon", "body-bones"]
+        ["no accepted form is left in the statement"]]
+    assert len(report["dropped"]) == 7  # the same lines refused again
+    assert [f.id for f in truth.load_facts(out)] == ["space-moon", "body-bones", "geo-nile"]
     assert os.path.exists(str(tmp_path / "facts.proposed.dropped.jsonl"))
+    # a kept fact that lost a form says which
+    assert report["trimmed"] == [{"id": "geo-nile", "trimmed": [
+        "accepted form 'the Arab Republic of Egypt' is not in the statement"]}]
+    with open(str(tmp_path / "facts.proposed.trimmed.jsonl")) as f:
+        assert [json.loads(line)["id"] for line in f] == ["geo-nile"]
     # a journal that already holds the exchange asks nothing again
     again = distill.stage_facts(out, journal, "m", seed=0, log=None,
                                 domains=["space and astronomy", "history"])
-    assert calls == [0, 0] and len(again["kept"]) == 2
+    assert calls == [0, 0] and len(again["kept"]) == 3

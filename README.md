@@ -177,11 +177,13 @@ Three pieces, all unit-tested and model-agnostic:
   answer against the facts relevant to its context, and `rlvr_step` mixes
   fact tasks with code tasks. The seed facts stand in for a set meant to be
   written with the teacher and approved by hand before a run leans on them;
-  `python3 -m nca_lm.distill facts` is how the teacher proposes one, each
-  proposal checked before it is put to you (every accepted form in its own
-  statement, no rejected form in it, the verifier reading the statement as
-  food for its question) and what was refused written down with its
-  reasons.
+  `python3 -m nca_lm.distill facts` is how the teacher proposes one, a
+  domain at a time. Before a proposal is put to you an accepted form is
+  dropped unless it is in its own statement (so "8 minutes" goes when the
+  statement says "eight minutes") and does not merely repeat the question;
+  a fact with no rejected form in its statement is kept, and one left with
+  nothing accepted is refused. What was trimmed and what was refused are
+  written beside the proposals.
 - **Calibration as food** (`rlvr_step(calibration_weight=…)`, a model with
   decision heads): the verifier's verdict is also taught to the `right`
   head, as a Brier score on the confidence the field stated while answering

@@ -621,12 +621,16 @@ def check_fact(obj: dict) -> tuple:
     """``(fact, problems, trimmed)`` for one proposed fact: ``fact`` is None
     when a problem keeps it out.
 
-    What is put to Rose has to hold together on its own terms: every
-    accepted form is in the statement it vouches for, no rejected form is,
-    and the verifier reads the statement as food for its question. (An
-    answer that is itself an accepted or rejected form is food or salt by
-    definition, so that is no test.) A negation the verifier would not read
-    as salt is trimmed from the fact, since the fact stands without it."""
+    What is put to Rose has to hold together on its own terms. An accepted
+    form is kept only if it is in the statement it vouches for (so "8
+    minutes" goes when the statement says "eight minutes") and does not
+    merely repeat the question's own words (so an answer that only echoes
+    the question is never food); a fact left with no accepted form is
+    refused. No rejected form may be in the statement, and the verifier
+    has to read the statement as food for its question. A negation the
+    verifier would not read as salt is trimmed too, since the fact stands
+    without it. What was trimmed is said, and nothing trimmed is fatal
+    unless it emptied the fact."""
     from nca_lm import truth
     problems = list(truth.validate_fact(obj))
     if problems:
@@ -639,22 +643,31 @@ def check_fact(obj: dict) -> tuple:
                           question=obj["question"].strip(), **lists)
     except (TypeError, AttributeError) as e:
         return None, [f"a field of the wrong kind ({e})"], []
+    said = " ".join(fact.statement.casefold().split())
+    asked = " ".join(fact.question.casefold().split())
+    unbacked = [a for a in fact.accept
+                if " ".join(a.casefold().split()) not in said]
+    echo = [a for a in fact.accept if a not in unbacked
+            and " ".join(a.casefold().split()) in asked]
+    trimmed = [f"accepted form {a!r} is not in the statement" for a in unbacked]
+    trimmed += [f"accepted form {a!r} only repeats the question" for a in echo]
+    if unbacked or echo:
+        fact = dataclasses.replace(
+            fact, accept=[a for a in fact.accept if a not in unbacked and a not in echo])
+    if not fact.accept:
+        return None, ["no accepted form is left in the statement"], trimmed
 
-    def verdict_label(text):
+    def verdict_label(text, fact=fact):
         return truth.verdict(text, fact.question, [fact]).label
 
-    said = fact.statement.casefold()
     if verdict_label(fact.statement) != "food":
         problems.append(f"the statement itself is "
                         f"{verdict_label(fact.statement)} for its question")
-    for form in fact.accept:
-        if form.casefold() not in said:
-            problems.append(f"accepted form {form!r} is not in the statement")
     for form in fact.reject:
-        if form.casefold() in said:
+        if " ".join(form.casefold().split()) in said:
             problems.append(f"rejected form {form!r} is in the statement")
     weak = [form for form in fact.negations if verdict_label(form) != "salt"]
-    trimmed = [f"negation {form!r} reads as {verdict_label(form)}" for form in weak]
+    trimmed += [f"negation {form!r} reads as {verdict_label(form)}" for form in weak]
     if weak:
         fact = dataclasses.replace(
             fact, negations=[n for n in fact.negations if n not in weak])
@@ -663,15 +676,16 @@ def check_fact(obj: dict) -> tuple:
 
 def stage_facts(out: str, journal, model: str, per_domain: int = 20,
                 domains=None, seed: int = 0, log=print, ask=None, **kw) -> dict:
-    """The teacher's proposed facts, each one checked against the verifier
-    before it is proposed: ``{"kept": [Fact], "dropped": [...]}``. What is
-    kept is written to ``out`` and what was refused, with its reasons, to
-    ``out`` with ``.dropped`` before its suffix. Nothing here is a fact for
-    the reward until Rose has read it."""
+    """The teacher's proposed facts, each one checked before it is
+    proposed: ``{"kept": [Fact], "dropped": [...], "trimmed": [...]}``.
+    What is kept is written to ``out``, what was refused with its reasons
+    to ``out`` with ``.dropped`` before its suffix, and what was trimmed
+    from a kept fact to the one with ``.trimmed``. Nothing here is a fact
+    for the reward until Rose has read it."""
     from nca_lm import teacher
     log = log or (lambda *_: None)
     ask = ask or teacher.ask
-    kept, dropped = [], []
+    kept, dropped, trimmed_notes = [], [], []
     seen_ids, seen_statements = set(), set()
     for domain in (domains or FACT_DOMAINS):
         reply = ask(
@@ -697,17 +711,21 @@ def stage_facts(out: str, journal, model: str, per_domain: int = 20,
             seen_statements.add(said)
             kept.append(fact)
             good += 1
+            if trimmed:
+                trimmed_notes.append({"id": fact.id, "trimmed": trimmed})
         log(f"facts/{domain}: {good} kept of {len(proposed)} lines")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         for fact in kept:
             f.write(json.dumps(dataclasses.asdict(fact), ensure_ascii=False) + "\n")
     stem, dot, suffix = out.rpartition(".")
-    with open(stem + ".dropped." + suffix, "w", encoding="utf-8") as f:
-        for row in dropped:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    log(f"facts: {len(kept)} kept, {len(dropped)} refused -> {out}")
-    return {"kept": kept, "dropped": dropped}
+    for name, rows in (("dropped", dropped), ("trimmed", trimmed_notes)):
+        with open(f"{stem}.{name}.{suffix}", "w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    log(f"facts: {len(kept)} kept, {len(dropped)} refused, "
+        f"{len(trimmed_notes)} trimmed -> {out}")
+    return {"kept": kept, "dropped": dropped, "trimmed": trimmed_notes}
 
 
 def main():
