@@ -361,10 +361,17 @@ tier) that is four training windows for the shortest band:
   With it every band is finite from step 0 and learns, and at batch 4 the
   two deepest bands still blow up and recover: epoch losses of 10^9–10^20
   at learning rates of 3e-4 and 1e-4, and NaNs with the gradient tail off.
+- **The long tiers alone learn for six hundred steps and then run away for
+  good.** Paragraph, thorough and complete from the identity start at
+  batch 8: all three within 2,000–2,500 by step 480, T=128's first blow-up
+  at step 660, and from about step 1,200 T=64 and T=128 sit at the cap
+  while T=32 climbs from 20,000 to 150,000 by step 1,800.
 - **Growing the bands in the measured order does not get past it here.**
   A rule trained at T=8 alone is not settled at 16 or 32 (on it T=16
-  never reads below 3,000 and T=32 sits at the cap), so the fine-tune
-  meets the same wall from its first step.
+  never reads below 3,000 and T=32 sits at the cap), and one trained at 8,
+  16 and 32 is not settled at 64 or 128: read there, the three-band model
+  runs away on every position at T=64 and is NaN at T=128. The fine-tune
+  would meet the same wall from its first step.
 
 `distill dial` is the probe: each held-out question at every depth,
 greedily and until the block ends, an answer cut after twice its tier's
