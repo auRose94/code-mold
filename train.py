@@ -93,6 +93,23 @@ def garden_dataset(garden_dir: str, seq_len: int):
     return ShardDataset(paths, seq_len=seq_len)
 
 
+def holdout_dataset(garden_dir: str, seq_len: int, row: int = 64):
+    """A holdout's windows. One shorter than a window is scored on as many
+    whole rows as it has, not on nothing: a tier of one-sentence answers
+    holds about a thousand held-out tokens, less than one long window."""
+    dataset = garden_dataset(garden_dir, seq_len)
+    if len(dataset):
+        return dataset
+    have = sum(len(shard) for shard in dataset.shards) - 1
+    shorter = have // row * row
+    if shorter < row:
+        raise SystemExit(f"holdout {garden_dir} has {have + 1} tokens: too "
+                         f"little to score (a row is {row})")
+    print(f"  holdout {garden_dir} is shorter than a window: scored on "
+          f"{shorter}-token ones", flush=True)
+    return garden_dataset(garden_dir, shorter)
+
+
 def band_weights(depths: list, mode: str) -> list:
     """Sampling probabilities over the bands.
 
@@ -127,6 +144,48 @@ def model_score(results: list) -> float:
     happened to be smallest and stops while the model is still improving.
     """
     return sum(r["capped"] for r in results) / len(results)
+
+
+def score_verdict(val_loss: float, best_val: float) -> str:
+    """What an epoch's score means to early stopping: ``"best"`` (a new
+    best), ``"waiting"`` (not finite, and no best yet: a deep band that
+    overflows before the rule settles is a run still starting, not one out
+    of patience), or ``"worse"``."""
+    if val_loss < best_val - 1e-4:
+        return "best"
+    return "worse" if math.isfinite(val_loss) or math.isfinite(best_val) \
+        else "waiting"
+
+
+def grow_bands(state: dict, bands, old_bands=()) -> dict:
+    """``state`` as the weights of a model with a readout per band in
+    ``bands``, from a checkpoint that was read through ``old_bands`` (none:
+    one shared readout). A band the checkpoint did not have starts from the
+    readout of the nearest one it did, so a fine-tune onto deeper bands
+    begins where the shallower ones ended. Everything else passes as it
+    is; a model with exactly the checkpoint's bands gets ``state`` back."""
+    bands = tuple(bands)
+    if not bands:
+        if "w_band" in state:
+            raise SystemExit("that checkpoint was read through a readout per "
+                             "band: fine-tune it with --band-readout too, or "
+                             "its shared readout would be an untrained one")
+        return state
+    old = state.get("w_band")
+    if old is None:
+        if "w_out" not in state:
+            return state
+        reads = [state["w_out"]] * len(bands)
+    else:
+        old_bands = tuple(old_bands)
+        if len(old_bands) != old.shape[0]:
+            raise SystemExit(f"checkpoint has {old.shape[0]} band readouts "
+                             f"and names bands {list(old_bands)}")
+        if old_bands == bands:
+            return state
+        reads = [old[min(range(len(old_bands)), key=lambda k: abs(old_bands[k] - d))]
+                 for d in bands]
+    return {**state, "w_band": torch.stack([r.detach().clone() for r in reads])}
 
 
 def token_loss(logits: torch.Tensor, y: torch.Tensor, clamp: float = 0.0,
@@ -311,7 +370,8 @@ def train(args):
                                                       "shard_*.npy")))
             if not val_paths:
                 raise SystemExit(f"no shards in {args.val_shards_dir}")
-            ds, vds = full_ds, ShardDataset(val_paths, seq_len=args.seq_len)
+            ds, vds = full_ds, holdout_dataset(args.val_shards_dir, args.seq_len,
+                                               args.grid_width)
             print(f"shards: {len(shard_paths)} train files ({len(ds):,} windows), "
                   f"{len(val_paths)} holdout files ({len(vds):,} val windows)")
         else:
@@ -414,7 +474,8 @@ def train(args):
     band_loaders, band_vdls, band_vds = {}, {}, {}
     for d, gdir in band_gardens.items():
         train_set = garden_dataset(gdir, args.seq_len)
-        band_vds[d] = garden_dataset(os.path.join(gdir, "holdout"), args.seq_len)
+        band_vds[d] = holdout_dataset(os.path.join(gdir, "holdout"), args.seq_len,
+                                      args.grid_width)
         band_loaders[d] = torch.utils.data.DataLoader(
             train_set, batch_size=args.batch, shuffle=True,
             num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
@@ -481,6 +542,9 @@ def train(args):
                     seen_labels.setdefault(name, []).append(
                         head_labels(name, logits, y, steps).reshape(-1))
         model.train()
+        if n == 0:
+            print(f"  warning: nothing held out to score at depth {steps}",
+                  flush=True)
         n = max(n, 1)
         result = {"loss": total / n, "capped": capped / n, "runaway": hot / n}
         if seen_logits:
@@ -745,12 +809,21 @@ def train(args):
         torch.set_rng_state(ck["torch_rng"].cpu())
         print(f"resumed: epoch {start_epoch + 1}, {steps_into_epoch} batches "
               f"in, global step {step}, best val {best_val:.4f}")
-    elif args.init_from and os.path.exists(args.init_from):
+    elif args.init_from:
+        if not os.path.exists(args.init_from):
+            raise SystemExit(f"--init-from {args.init_from}: no such checkpoint "
+                             "(a fine-tune asked for is not a run from scratch)")
         ckpt = torch.load(args.init_from, map_location=device,
                           weights_only=False)
-        model.load_state_dict(ckpt["state_dict"])
+        from nca_lm.model_2d_attn import bands_from_config
+        old_bands = bands_from_config(ckpt.get("config", {}))
+        model.load_state_dict(grow_bands(
+            ckpt["state_dict"], getattr(model, "band_depths", ()), old_bands))
+        grown = list(getattr(model, "band_depths", ()))
         print(f"initialized from {args.init_from} "
-              f"(teacher val {ckpt.get('best_val', '?')})")
+              f"(teacher val {ckpt.get('best_val', '?')})"
+              + (f", readouts {list(old_bands) or 'shared'} -> {grown}"
+                 if grown and tuple(old_bands) != tuple(grown) else ""))
 
     # --- train ---
     t0 = time.time()
@@ -868,11 +941,15 @@ def train(args):
         # Early stopping + best-checkpoint tracking (best_state on CPU), on
         # the capped score: a resumed run whose stored ``best_val`` is a raw
         # mean simply records a new best on its first epoch.
-        if val_loss < best_val - 1e-4:
+        if score_verdict(val_loss, best_val) == "best":
             best_val = val_loss
             best_state = {k: v.detach().cpu().clone()
                           for k, v in model.state_dict().items()}
             patience_count = 0
+        elif score_verdict(val_loss, best_val) == "waiting":
+            if epoch == start_epoch or (epoch + 1) % 10 == 0:
+                print(f"  no finite score yet at epoch {epoch+1}: a band "
+                      "still overflows, patience not counted", flush=True)
         else:
             patience_count += 1
             if patience_count >= args.patience:

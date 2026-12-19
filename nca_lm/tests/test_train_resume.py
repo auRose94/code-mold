@@ -5,7 +5,7 @@ import tempfile
 
 import torch
 
-from train import atomic_save, CHECKPOINT_PATH
+from train import atomic_save, CHECKPOINT_PATH, score_verdict
 
 
 class TestAtomicSave:
@@ -99,3 +99,19 @@ class TestResumeState:
         again = [b[0][0].tolist() for b in dl2]
         assert again == batches[0]
         assert batches[1] != batches[0]  # different epochs differ
+
+
+class TestScoreVerdict:
+    """A run whose deepest band overflows before the rule settles is still
+    starting: it has no score yet to be out of patience against."""
+
+    def test_before_any_finite_score_a_nan_epoch_waits(self):
+        assert score_verdict(3.0, float("inf")) == "best"
+        assert score_verdict(float("nan"), float("inf")) == "waiting"
+        assert score_verdict(float("inf"), float("inf")) == "waiting"
+
+    def test_once_a_best_exists_a_diverged_epoch_is_a_worse_one(self):
+        assert score_verdict(3.5, 3.0) == "worse"
+        assert score_verdict(float("nan"), 3.0) == "worse"
+        assert score_verdict(3.0, 3.0) == "worse"  # not better by enough
+        assert score_verdict(2.99, 3.0) == "best"

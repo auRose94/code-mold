@@ -8,8 +8,8 @@ import pytest
 import torch
 
 from nca_lm.model_2d_attn import NCA2DAttn_LM
-from train import (band_step, choose_bands, garden_dataset, parse_band_gardens,
-                   token_loss)
+from train import (band_step, choose_bands, garden_dataset, holdout_dataset,
+                   parse_band_gardens, token_loss)
 
 
 def test_parse_band_gardens():
@@ -83,3 +83,17 @@ def test_garden_dataset(tmp_path):
     assert len(ds) == (100 - 16 - 1) // 16 + 1
     with pytest.raises(SystemExit):
         garden_dataset(str(tmp_path / "elsewhere"), seq_len=16)
+
+
+def test_a_holdout_shorter_than_a_window_is_scored_on_whole_rows(tmp_path, capsys):
+    np.save(os.path.join(tmp_path, "shard_00000.npy"),
+            np.arange(200, dtype=np.int32))
+    assert len(garden_dataset(str(tmp_path), seq_len=256)) == 0
+    # three rows of 64 fit (a window of 192 wants 193 tokens); nothing is
+    # scored at zero and reported as a perfect loss
+    ds = holdout_dataset(str(tmp_path), seq_len=256, row=64)
+    assert len(ds) == 1 and ds[0][0].numel() == 192
+    assert "scored on 192-token ones" in capsys.readouterr().out
+    assert len(holdout_dataset(str(tmp_path), seq_len=64, row=64)) == 3
+    with pytest.raises(SystemExit, match="too little"):
+        holdout_dataset(str(tmp_path), seq_len=256, row=256)

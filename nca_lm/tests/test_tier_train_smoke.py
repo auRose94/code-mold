@@ -91,3 +91,22 @@ def test_band_gardens_need_a_separate_holdout_directory(tmp_path):
     proc, log, _ = _train(tmp_path, out, [], holdout=False)
     assert proc.returncode != 0
     assert "--band-garden needs --shards-dir and --val-shards-dir" in log
+
+
+def test_a_fine_tune_onto_more_bands_begins_where_the_fewer_ended(tmp_path):
+    out, _ = _garden(tmp_path)
+    two, log, taught = _train(tmp_path, out, ["--band-readout"])
+    assert two.returncode == 0, log
+    deeper = ["--band-garden", f"4={os.path.join(out, 'tier4')}",
+              "--multi-depth", "1,2,4", "--band-readout"]
+    # a fine-tune asked of a checkpoint that is not there is not a run
+    # from scratch
+    gone, log, _ = _train(tmp_path, out, deeper + ["--init-from",
+                                                   str(tmp_path / "nowhere.pt")])
+    assert gone.returncode != 0 and "no such checkpoint" in log
+    three, log, grown = _train(tmp_path, out, deeper + ["--init-from", taught])
+    assert three.returncode == 0, log
+    assert "readouts [1, 2] -> [1, 2, 4]" in log
+    import torch
+    bands = torch.load(grown, map_location="cpu", weights_only=False)["state_dict"]["w_band"]
+    assert bands.shape[0] == 3

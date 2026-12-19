@@ -5,6 +5,7 @@ import torch
 
 from nca_lm.model_2d_attn import NCA2DAttn_LM, bands_from_config
 from nca_lm.model_2d_attn_jev import NCA2DAttnJev_LM
+from train import grow_bands
 
 SHAPE = dict(vocab_size=32, d_model=8, hidden=16, grid_width=4)
 
@@ -97,3 +98,42 @@ def test_a_banded_checkpoint_round_trips(tmp_path):
     with torch.no_grad():
         assert torch.equal(model(x, steps=16), swept(x, steps=16))
         assert torch.equal(model(x, steps=16), m(x, steps=16))
+
+
+def test_a_fine_tune_onto_bands_begins_where_the_shared_readout_ended():
+    one, three = _model(), _model(band_depths=[8, 16, 32]).eval()
+    one.eval()
+    three.load_state_dict(grow_bands(one.state_dict(), three.band_depths))
+    x = torch.randint(0, 32, (2, 12))
+    with torch.no_grad():
+        for depth in (8, 16, 32):
+            assert torch.allclose(three(x, steps=depth), one(x, steps=depth))
+
+
+def test_a_fine_tune_onto_deeper_bands_begins_at_the_nearest_readout():
+    three = _model(band_depths=[8, 16, 32])
+    five = _model(band_depths=[8, 16, 32, 64, 128])
+    taught = three.w_band.detach().clone()
+    with torch.no_grad():
+        taught[2] += 1.0  # what the deepest taught band learned
+    grown = grow_bands({**three.state_dict(), "w_band": taught},
+                       five.band_depths, three.band_depths)
+    five.load_state_dict(grown)
+    assert torch.equal(grown["w_band"][:3], taught)
+    # both new bands start from the band nearest them, the deepest taught
+    assert torch.equal(grown["w_band"][3], taught[2])
+    assert torch.equal(grown["w_band"][4], taught[2])
+    # the rest of the checkpoint is passed on untouched
+    assert all(torch.equal(grown[k], v) for k, v in three.state_dict().items()
+               if k != "w_band")
+
+
+def test_bands_that_match_are_left_alone_and_dropping_them_is_refused():
+    state = _model().state_dict()
+    assert grow_bands(state, ()) is state
+    three = _model(band_depths=[8, 16, 32]).state_dict()
+    assert grow_bands(three, (8, 16, 32), (8, 16, 32)) is three
+    with pytest.raises(SystemExit, match="band-readout"):
+        grow_bands(three, (), (8, 16, 32))
+    with pytest.raises(SystemExit, match="names bands"):
+        grow_bands(three, (8, 16, 32, 64), (8, 16))
