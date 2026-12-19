@@ -496,15 +496,21 @@ def stage_dial(model_path: str, garden_dir: str, questions_path: str, journal,
     log = log or (lambda *_: None)
     with open(os.path.join(garden_dir, "garden.json"), encoding="utf-8") as f:
         manifest = json.load(f)
-    tiers = {int(b): next(t for t in TIERS if t.name == info["name"])
-             for b, info in sorted(manifest["tiers"].items(), key=lambda kv: int(kv[0]))}
-    if bands:
-        tiers = {b: t for b, t in tiers.items() if b in bands}
+    taught_tiers = {int(b): next(t for t in TIERS if t.name == info["name"])
+                    for b, info in sorted(manifest["tiers"].items(),
+                                          key=lambda kv: int(kv[0]))}
+    tiers = {b: t for b, t in taught_tiers.items() if not bands or b in bands}
     tokenizer = Tokenizer.from_file(os.path.join(garden_dir, "tokenizer.json"))
     questions = {r["id"]: r["question"] for r in load_questions(questions_path)}
     holdout = sorted(manifest["holdout_questions"])
-    taught = [qid for qid in questions if qid not in holdout
-              and answers_for(journal, qid, list(tiers.values()))]
+    # what the garden kept: every tier passing, against the whole ladder
+    kept = [qid for qid in questions
+            if answers_for(journal, qid, list(taught_tiers.values()))]
+    taught = [qid for qid in kept if qid not in holdout]
+    if not taught:
+        raise SystemExit(f"{getattr(journal, 'path', 'the journal')} keeps no taught "
+                         "question for this garden: is it the journal the garden "
+                         "was built from?")
     asked = holdout if split == "holdout" else taught
     if limit is not None:
         asked = asked[:limit]
@@ -543,8 +549,9 @@ def stage_dial(model_path: str, garden_dir: str, questions_path: str, journal,
                             "text": tokenizer.decode(ids, skip_special_tokens=True).strip()})
             teacher.append({"question": qid, "depth": depth, "ended": True,
                             "text": best_answer(journal, qid, tier)})
-        log(f"dial: {len(student) // len(tiers)}/{len(asked)} questions asked "
-            f"at {len(tiers)} depths")
+        done = len(student) // len(tiers)
+        if done % 5 == 0 or done == len(asked):
+            log(f"dial: {done}/{len(asked)} questions asked at {len(tiers)} depths")
     return {"model": model_path, "garden": garden_dir, "split": split,
             "questions": len(asked), "runway": runway, "budget": budget,
             "centers": centers, "answers": student,

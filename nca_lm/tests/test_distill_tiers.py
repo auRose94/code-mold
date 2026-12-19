@@ -312,3 +312,13 @@ def test_the_dial_asks_each_question_at_every_depth_and_grades_it(tmp_path):
                                  generate=generate, log=None)
     assert trained["split"] == "train" and trained["questions"] == 1
     assert trained["answers"][0]["question"] != holdout_id
+    # one depth of a five-tier garden: the ladder that kept the questions
+    # is still the whole ladder's
+    shallow = distill.stage_dial("unused", out, path, journal, bands=[8],
+                                 generate=generate, log=None)
+    assert asked_with[-1][1] == 8
+    assert list(shallow["student"]["depths"]) == ["8"]
+    assert shallow["budget"] == {8: 64}
+    with pytest.raises(SystemExit, match="keeps no taught question"):
+        distill.stage_dial("unused", out, path, teacher.Journal(
+            str(tmp_path / "elsewhere.jsonl")), generate=generate, log=None)
