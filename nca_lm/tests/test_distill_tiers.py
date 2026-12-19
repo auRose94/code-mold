@@ -322,3 +322,74 @@ def test_the_dial_asks_each_question_at_every_depth_and_grades_it(tmp_path):
     with pytest.raises(SystemExit, match="keeps no taught question"):
         distill.stage_dial("unused", out, path, teacher.Journal(
             str(tmp_path / "elsewhere.jsonl")), generate=generate, log=None)
+
+
+MOON = {"id": "space-moon", "domain": "space and astronomy",
+        "statement": "The Moon is Earth's only natural satellite.",
+        "question": "What is Earth's only natural satellite?",
+        "accept": ["Moon"], "reject": ["Mars", "Venus"],
+        "paraphrases": ["Earth has one natural satellite, the Moon"],
+        "negations": ["Earth's only natural satellite is not the Moon"]}
+
+
+def test_a_proposed_fact_has_to_hold_together_before_it_is_put_to_rose():
+    fact, problems, trimmed = distill.check_fact(MOON)
+    assert fact is not None and problems == [] and trimmed == []
+    assert fact.id == "space-moon" and fact.reject == ["Mars", "Venus"]
+    # every accepted form is in the statement it vouches for, and the
+    # verifier reads the statement as food for its own question
+    _, problems, _ = distill.check_fact(MOON | {"accept": ["Luna"]})
+    assert problems == ["the statement itself is bland for its question",
+                        "accepted form 'Luna' is not in the statement"]
+    # no rejected form is in the statement
+    problems = distill.check_fact(MOON | {"reject": ["Earth's only natural satellite"]})[1]
+    assert problems[0] == "the statement itself is salt for its question"
+    assert problems[1].startswith("rejected form ") and problems[1].endswith(" is in the statement")
+    assert distill.check_fact(MOON | {"reject": ["a star"]})[0] is not None
+    # a malformed one never reaches the verifier
+    assert distill.check_fact({"id": "x"})[0] is None
+    assert distill.check_fact(MOON | {"accept": "Moon"})[0] is None
+    # a negation the verifier would read as food is trimmed, not kept
+    fact, problems, trimmed = distill.check_fact(
+        MOON | {"negations": ["The Moon is not a planet", MOON["negations"][0]]})
+    assert fact is not None and problems == []
+    assert fact.negations == [MOON["negations"][0]]
+    assert trimmed == ["negation 'The Moon is not a planet' reads as food"]
+
+
+def test_proposed_facts_are_kept_once_and_the_rest_is_written_down(tmp_path, monkeypatch):
+    from nca_lm import truth
+    bones = {"id": "body-bones", "domain": "health",
+             "statement": "The adult human body has 206 bones.",
+             "question": "How many bones are in the adult human body?",
+             "accept": ["206"], "reject": ["201"]}
+    twice = MOON | {"id": "space-moon-again"}
+    lines = [json.dumps(MOON), "```", "not json at all",
+             json.dumps(bones), json.dumps(twice),
+             json.dumps(MOON | {"id": "space-luna", "accept": ["Luna"]})]
+    calls = []
+
+    def chat(messages, **kw):
+        calls.append(kw["seed"])
+        return teacher.Reply("\n".join(lines), 10, 100, 0.1)
+
+    monkeypatch.setattr(teacher, "chat", chat)
+    out = str(tmp_path / "facts.proposed.jsonl")
+    journal = teacher.Journal(str(tmp_path / "facts.jsonl"))
+    report = distill.stage_facts(out, journal, "m", seed=0, log=None,
+                                 domains=["space and astronomy", "history"])
+    assert calls == [0, 0]  # asked once a domain
+    assert [f.id for f in report["kept"]] == ["space-moon", "body-bones"]
+    assert [f.domain for f in report["kept"]] == ["space and astronomy"] * 2
+    # the second domain was handed the same lines: repeats are refused
+    assert [d["problems"] for d in report["dropped"][:2]] == [
+        ["the statement is already proposed"],
+        ["the statement itself is bland for its question",
+         "accepted form 'Luna' is not in the statement"]]
+    assert len(report["dropped"]) == 6  # the same three refused again
+    assert [f.id for f in truth.load_facts(out)] == ["space-moon", "body-bones"]
+    assert os.path.exists(str(tmp_path / "facts.proposed.dropped.jsonl"))
+    # a journal that already holds the exchange asks nothing again
+    again = distill.stage_facts(out, journal, "m", seed=0, log=None,
+                                domains=["space and astronomy", "history"])
+    assert calls == [0, 0] and len(again["kept"]) == 2

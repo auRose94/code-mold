@@ -1,6 +1,6 @@
 """Distil a tiered conversation set from the local teacher.
 
-Four stages; the first three resume through a journal:
+Five stages; the first three and the last resume through a journal:
 
     questions   the teacher writes questions across a list of domains
     answers     every question is answered at every tier: one sentence, two
@@ -10,6 +10,9 @@ Four stages; the first three resume through a journal:
                 ``train.py --band-garden`` teaches band d on tier d
     dial        the student is asked each held-out question at every depth,
                 and what it says is graded against every tier
+    facts       the teacher proposes true statements for the reward
+                (``nca_lm/truth.py``'s schema), each checked before it is
+                put to Rose; nothing is a fact until she has read it
 
 The student never sees what named the tier. The length instruction reaches
 the teacher as a system message and is dropped from the student's document,
@@ -28,9 +31,12 @@ answering, and runs past the budget.
     python3 -m nca_lm.distill dial --model model.pt --garden data/distill/garden \\
         --questions data/distill/questions.jsonl \\
         --journal data/distill/answers.journal.jsonl
+    python3 -m nca_lm.distill facts --out data/distill/facts.proposed.jsonl \\
+        --journal data/distill/facts.journal.jsonl
 """
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -559,6 +565,151 @@ def stage_dial(model_path: str, garden_dir: str, questions_path: str, journal,
             "teacher": dial_report(teacher, tiers, centers)}
 
 
+# --- stage: facts ----------------------------------------------------------
+
+# Domains a checkable, settled fact can live in, each with the prefix its
+# ids take. The rest of DOMAINS (advice, feelings, stories, play) hold few
+# truths a lexical verifier can check.
+FACT_DOMAINS = {
+    "everyday science": "science", "nature and animals": "nature",
+    "the human body and health": "body", "technology and computers": "tech",
+    "programming": "programming", "history": "history", "geography": "geo",
+    "food and cooking": "food", "mathematics and logic": "math",
+    "language and words": "language", "space and astronomy": "space",
+    "sports and movement": "sport",
+    "money and everyday economics": "money", "plants and gardening": "plants",
+    "weather and climate": "weather",
+    "transport and how machines work": "transport", "art and music": "art",
+}
+
+FACT_PROMPT = (
+    "Write {n} true facts about {domain}, one JSON object per line and no "
+    "other text. Each object has exactly these fields: \"id\" (short, "
+    "kebab-case, starting with \"{prefix}-\"), \"statement\" (one sentence), "
+    "\"domain\" (\"{domain}\"), \"question\" (a natural question whose answer "
+    "is the statement), \"accept\" (one to four short phrases, each appearing "
+    "in the statement, any one of which shows that an answer states the "
+    "fact: a number with what it counts, a name, a date), \"reject\" (up to "
+    "four common wrong answers, each contradicting the statement), "
+    "\"paraphrases\" (one or two restatements of the statement), "
+    "\"negations\" (the statement denied, the denied phrase after the "
+    "\"not\"). Every fact must be checkable, settled and uncontroversial: "
+    "nothing that changes over time (prices, records, who holds an office, "
+    "the ages of living people), nothing statistical without a source, no "
+    "opinions. Mix ones a child could check with ones that need real "
+    "knowledge, and do not repeat a fact.")
+
+
+def parse_facts(text: str) -> list[dict]:
+    """The JSON objects in the teacher's answer, one a line. A line that is
+    not one (a fence, a stray sentence) is passed over."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip().strip("`")
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def check_fact(obj: dict) -> tuple:
+    """``(fact, problems, trimmed)`` for one proposed fact: ``fact`` is None
+    when a problem keeps it out.
+
+    What is put to Rose has to hold together on its own terms: every
+    accepted form is in the statement it vouches for, no rejected form is,
+    and the verifier reads the statement as food for its question. (An
+    answer that is itself an accepted or rejected form is food or salt by
+    definition, so that is no test.) A negation the verifier would not read
+    as salt is trimmed from the fact, since the fact stands without it."""
+    from nca_lm import truth
+    problems = list(truth.validate_fact(obj))
+    if problems:
+        return None, problems, []
+    lists = {name: [s.strip() for s in obj.get(name) or []]
+             for name in ("accept", "reject", "paraphrases", "negations")}
+    try:
+        fact = truth.Fact(id=obj["id"].strip(), statement=obj["statement"].strip(),
+                          domain=obj["domain"].strip(),
+                          question=obj["question"].strip(), **lists)
+    except (TypeError, AttributeError) as e:
+        return None, [f"a field of the wrong kind ({e})"], []
+
+    def verdict_label(text):
+        return truth.verdict(text, fact.question, [fact]).label
+
+    said = fact.statement.casefold()
+    if verdict_label(fact.statement) != "food":
+        problems.append(f"the statement itself is "
+                        f"{verdict_label(fact.statement)} for its question")
+    for form in fact.accept:
+        if form.casefold() not in said:
+            problems.append(f"accepted form {form!r} is not in the statement")
+    for form in fact.reject:
+        if form.casefold() in said:
+            problems.append(f"rejected form {form!r} is in the statement")
+    weak = [form for form in fact.negations if verdict_label(form) != "salt"]
+    trimmed = [f"negation {form!r} reads as {verdict_label(form)}" for form in weak]
+    if weak:
+        fact = dataclasses.replace(
+            fact, negations=[n for n in fact.negations if n not in weak])
+    return (None, problems, trimmed) if problems else (fact, [], trimmed)
+
+
+def stage_facts(out: str, journal, model: str, per_domain: int = 20,
+                domains=None, seed: int = 0, log=print, ask=None, **kw) -> dict:
+    """The teacher's proposed facts, each one checked against the verifier
+    before it is proposed: ``{"kept": [Fact], "dropped": [...]}``. What is
+    kept is written to ``out`` and what was refused, with its reasons, to
+    ``out`` with ``.dropped`` before its suffix. Nothing here is a fact for
+    the reward until Rose has read it."""
+    from nca_lm import teacher
+    log = log or (lambda *_: None)
+    ask = ask or teacher.ask
+    kept, dropped = [], []
+    seen_ids, seen_statements = set(), set()
+    for domain in (domains or FACT_DOMAINS):
+        reply = ask(
+            journal, f"facts/{domain}",
+            [{"role": "user", "content": FACT_PROMPT.format(
+                n=per_domain, domain=domain, prefix=FACT_DOMAINS[domain])}],
+            model=model, thinking=False, max_tokens=2600, temperature=0.8,
+            seed=seed, log=None, **kw)
+        proposed = parse_facts(reply.text)
+        good = 0
+        for obj in proposed:
+            fact, problems, trimmed = check_fact(obj | {"domain": domain})
+            if fact is not None:
+                said = " ".join(fact.statement.lower().split())
+                if fact.id in seen_ids:
+                    fact, problems = None, [f"the id {fact.id} is already taken"]
+                elif said in seen_statements:
+                    fact, problems = None, ["the statement is already proposed"]
+            if fact is None:
+                dropped.append({"domain": domain, "fact": obj, "problems": problems})
+                continue
+            seen_ids.add(fact.id)
+            seen_statements.add(said)
+            kept.append(fact)
+            good += 1
+        log(f"facts/{domain}: {good} kept of {len(proposed)} lines")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        for fact in kept:
+            f.write(json.dumps(dataclasses.asdict(fact), ensure_ascii=False) + "\n")
+    stem, dot, suffix = out.rpartition(".")
+    with open(stem + ".dropped." + suffix, "w", encoding="utf-8") as f:
+        for row in dropped:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    log(f"facts: {len(kept)} kept, {len(dropped)} refused -> {out}")
+    return {"kept": kept, "dropped": dropped}
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="stage", required=True)
@@ -600,6 +751,13 @@ def main():
                         "median, in tokens (default 2)")
     d.add_argument("--device", default="auto")
     d.add_argument("--json", default=None, help="write the whole report here")
+    f = sub.add_parser("facts")
+    f.add_argument("--out", required=True)
+    f.add_argument("--journal", required=True)
+    f.add_argument("--model", default="Qwen4-35B-A3B-UD-Q4_K_XL-Loom")
+    f.add_argument("--per-domain", type=int, default=20)
+    f.add_argument("--domains", default=None, help="a comma-separated subset")
+    f.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
     from nca_lm import teacher
@@ -611,6 +769,10 @@ def main():
     elif args.stage == "answers":
         stage_answers(args.questions, teacher.Journal(args.journal), args.model,
                       bands=bands, limit=args.limit)
+    elif args.stage == "facts":
+        stage_facts(args.out, teacher.Journal(args.journal), args.model,
+                    per_domain=args.per_domain, seed=args.seed,
+                    domains=args.domains.split(",") if args.domains else None)
     elif args.stage == "dial":
         report = stage_dial(args.model, args.garden, args.questions,
                             teacher.Journal(args.journal), bands=bands,
