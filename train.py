@@ -110,16 +110,26 @@ def holdout_dataset(garden_dir: str, seq_len: int, row: int = 64):
     return garden_dataset(garden_dir, shorter)
 
 
-def band_weights(depths: list, mode: str) -> list:
+def band_weights(depths: list, mode: str, sizes=None) -> list:
     """Sampling probabilities over the bands.
 
-    ``uniform``: every band equally likely. ``inv``: proportional to
+    ``uniform``: every band equally likely. ``tokens``: proportional to the
+    size of each band's garden (``sizes``), so one epoch is one pass over
+    every garden and a small one is not gone round dozens of times while a
+    large one is seen once (the distilled tiers differ about twentyfold
+    in size). ``inv``: proportional to
     1/depth, so every band costs the same expected compute and the total
     grows with the number of bands, not with the deepest one (five octaves
     8..128 cost 2.6x a single band, not 31x).
     """
     if mode == "uniform":
         w = [1.0] * len(depths)
+    elif mode == "tokens":
+        if sizes is None or len(sizes) != len(depths):
+            raise ValueError(f"band sampling {mode!r} needs a garden size per band")
+        w = [float(n) for n in sizes]
+        if min(w) <= 0:
+            raise ValueError(f"band sampling {mode!r} over gardens of sizes {sizes}")
     elif mode == "inv":
         w = [1.0 / d for d in depths]
     else:
@@ -484,6 +494,10 @@ def train(args):
             band_vds[d], batch_size=args.batch, shuffle=False,
             num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
             drop_last=False)
+        if len(train_set) < args.batch:
+            raise SystemExit(f"band {d}: {len(train_set)} train windows in {gdir} "
+                             f"is fewer than one batch of {args.batch}; a "
+                             "shorter --seq-len or --batch")
         print(f"band {d}: own garden {gdir} ({len(train_set):,} train windows, "
               f"{len(band_vds[d]):,} holdout windows)")
 
@@ -498,7 +512,10 @@ def train(args):
     if len(depth_list) > 1:
         sampling = getattr(args, "band_sampling", "all")
         if sampling != "all":
-            band_probs = band_weights(depth_list, sampling)
+            band_probs = band_weights(
+                depth_list, sampling,
+                sizes=[len(band_loaders[d].dataset) if d in band_loaders else len(ds)
+                       for d in depth_list] if sampling == "tokens" else None)
         print("multi-band training: depths "
               f"{depth_list}, "
               + (f"one band per step with probabilities "
@@ -1071,12 +1088,14 @@ if __name__ == "__main__":
     p.add_argument("--multi-depth", type=str, default=None,
                    help="comma-separated settling depths to anchor, e.g. "
                         "8,16,32 (depth-capable arches only)")
-    p.add_argument("--band-sampling", choices=["all", "uniform", "inv"],
-                   default="all",
+    p.add_argument("--band-sampling",
+                   choices=["all", "uniform", "tokens", "inv"], default="all",
                    help="all: every band every step (cost = sum of depths). "
-                        "uniform: one random band per step. inv: one band per "
-                        "step with probability proportional to 1/depth, so "
-                        "cost grows with the number of bands, not the deepest")
+                        "uniform: one random band per step. tokens: one band "
+                        "per step with probability proportional to its "
+                        "garden's size. inv: one band per step with "
+                        "probability proportional to 1/depth, so cost grows "
+                        "with the number of bands, not the deepest")
     p.add_argument("--band-garden", action="append", default=[],
                    metavar="DEPTH=DIR",
                    help="anchor band DEPTH on DIR's shards and score it on "

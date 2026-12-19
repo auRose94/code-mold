@@ -8,8 +8,8 @@ import pytest
 import torch
 
 from nca_lm.model_2d_attn import NCA2DAttn_LM
-from train import (band_step, choose_bands, garden_dataset, holdout_dataset,
-                   parse_band_gardens, token_loss)
+from train import (band_step, band_weights, choose_bands, garden_dataset,
+                   holdout_dataset, parse_band_gardens, token_loss)
 
 
 def test_parse_band_gardens():
@@ -97,3 +97,13 @@ def test_a_holdout_shorter_than_a_window_is_scored_on_whole_rows(tmp_path, capsy
     assert len(holdout_dataset(str(tmp_path), seq_len=64, row=64)) == 3
     with pytest.raises(SystemExit, match="too little"):
         holdout_dataset(str(tmp_path), seq_len=256, row=256)
+
+
+def test_bands_may_be_drawn_in_proportion_to_their_gardens():
+    depths = [8, 16, 32, 64, 128]
+    assert band_weights(depths, "tokens", sizes=[20, 30, 70, 200, 400]) == \
+        pytest.approx([n / 720 for n in (20, 30, 70, 200, 400)])
+    with pytest.raises(ValueError, match="garden size per band"):
+        band_weights(depths, "tokens")
+    with pytest.raises(ValueError, match="sizes"):
+        band_weights(depths, "tokens", sizes=[0, 30, 70, 200, 400])
