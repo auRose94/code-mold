@@ -8,12 +8,15 @@
 #
 # usage: run_ab.sh <garden-dir> <work-dir> [--dry-run] [--resume] [name...]
 #   garden-dir  a code garden: shard_*.npy, holdout/, tokenizer.json
-#   names       any of: 2d 3d 4d   (default: all three, in that order)
+#   names       any of: 2d 3d 4d moe   (default: the first three, in that
+#               order; moe is the 2D field's rule routed to experts, at the
+#               dense rule's budget)
 #
 # Knobs (environment): AB_DEVICE=0 AB_D_MODEL=256 AB_BUDGET=25000000
 #   AB_SEQ=1024 AB_BATCH=4 AB_EPOCHS=1 AB_LR=3e-4 AB_BANDS=8,16,32
 #   AB_SAMPLING=inv AB_EVAL_EVERY=2000 AB_EVAL_WINDOWS=512
-#   AB_SAVE_EVERY=1000 AB_EXTRA="..." (more train.py arguments)
+#   AB_SAVE_EVERY=1000 AB_EXPERTS=8 AB_TOPK=1 AB_AUX=0.01
+#   AB_EXTRA="..." (more train.py arguments)
 
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -29,7 +32,7 @@ for a in "$@"; do
   case "$a" in
     --dry-run) DRY=1 ;;
     --resume) RESUME=(--resume) ;;
-    2d|3d|4d) NAMES+=("$a") ;;
+    2d|3d|4d|moe) NAMES+=("$a") ;;
     *) echo "unknown argument: $a" >&2; exit 2 ;;
   esac
 done
@@ -52,6 +55,9 @@ AB_SAVE_EVERY=${AB_SAVE_EVERY:-1000}
 # deep band's loss is a few 1e5-nat outliers; unclamped, they poisoned the
 # first A/B within 200 steps.
 AB_CLAMP=${AB_CLAMP:-20}
+AB_EXPERTS=${AB_EXPERTS:-8}
+AB_TOPK=${AB_TOPK:-1}
+AB_AUX=${AB_AUX:-0.01}
 AB_EXTRA=${AB_EXTRA:-}
 
 arch_of() {
@@ -59,6 +65,7 @@ arch_of() {
     2d) echo field2d-attn ;;
     3d) echo field3d-attn ;;
     4d) echo field4d-attn ;;
+    moe) echo field2d-attn-moe ;;
   esac
 }
 
@@ -69,11 +76,14 @@ grid_args() {
     2d) GRID=(--grid-width 64) ;;
     3d) GRID=(--grid-width 32 --grid-height 8) ;;
     4d) GRID=(--grid-width 8 --grid-height 4 --grid-depth 4 --grid-layers 2) ;;
+    moe) GRID=(--grid-width 64) ;;
   esac
 }
 
 hidden_for() {
-  python3 -c "from nca_lm import shapes; print(shapes.matched_hidden('$1', $AB_D_MODEL, $AB_BUDGET))"
+  local experts=1
+  case "$1" in *-moe) experts=$AB_EXPERTS ;; esac
+  python3 -c "from nca_lm import shapes; print(shapes.matched_hidden('$1', $AB_D_MODEL, $AB_BUDGET, experts=$experts))"
 }
 
 run_arm() {
@@ -81,7 +91,9 @@ run_arm() {
   arch=$(arch_of "$name")
   grid_args "$name"
   hidden=$(hidden_for "$arch") || return 1
-  local cmd=(python3 -u train.py --arch "$arch" "${GRID[@]}"
+  local route=()
+  case "$arch" in *-moe) route=(--experts "$AB_EXPERTS" --top-k "$AB_TOPK" --aux-weight "$AB_AUX") ;; esac
+  local cmd=(python3 -u train.py --arch "$arch" "${GRID[@]}" "${route[@]}"
     --d-model "$AB_D_MODEL" --hidden "$hidden"
     --shards-dir "$GARDEN" --val-shards-dir "$GARDEN/holdout"
     --tokenizer "$GARDEN/tokenizer.json" --vocab "$AB_VOCAB"

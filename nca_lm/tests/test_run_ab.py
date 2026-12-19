@@ -104,3 +104,29 @@ def test_real_run_needs_a_finished_garden(tmp_path):
                           env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
     assert proc.returncode == 1
     assert "missing:" in proc.stderr and "no shards" in proc.stderr
+
+
+def test_a_routed_arm_matches_the_dense_budget_over_its_experts(tmp_path):
+    (cmd,) = arms(dry_run(tmp_path, "moe")).values()
+    assert "--arch field2d-attn-moe --grid-width 64 " in cmd
+    assert "--experts 8 --top-k 1 --aux-weight 0.01" in cmd
+    from nca_lm import shapes
+    hidden = int(cmd.split("--hidden ")[1].split()[0])
+    dense = shapes.matched_hidden("field2d-attn", 256, 25_000_000)
+    # the dense arm's budget, spent on eight narrow experts and a router
+    spent = shapes.rule_params("field2d-attn-moe", 256, hidden, experts=8)
+    assert 25_000_000 * 0.95 <= spent <= 25_000_000
+    assert shapes.rule_params("field2d-attn-moe", 256, hidden + 64, experts=8) > 25_000_000
+    assert hidden < dense // 8 + 64
+
+
+def test_the_routed_arm_s_experts_come_from_the_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("AB_EXPERTS", "4")
+    monkeypatch.setenv("AB_TOPK", "2")
+    monkeypatch.setenv("AB_AUX", "0.05")
+    (cmd,) = arms(dry_run(tmp_path, "moe")).values()
+    assert "--experts 4 --top-k 2 --aux-weight 0.05" in cmd
+    from nca_lm import shapes
+    hidden = int(cmd.split("--hidden ")[1].split()[0])
+    assert shapes.rule_params("field2d-attn-moe", 256, hidden, experts=4) <= 25_000_000
+    assert shapes.rule_params("field2d-attn-moe", 256, hidden + 64, experts=4) > 25_000_000
