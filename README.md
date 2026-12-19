@@ -176,7 +176,12 @@ Three pieces, all unit-tested and model-agnostic:
   (`nca_lm/facts/seed.jsonl` holds 23 to start). `verdict()` reads an
   answer against the facts relevant to its context, and `rlvr_step` mixes
   fact tasks with code tasks. The seed facts stand in for a set meant to be
-  written with the teacher and approved by hand before a run leans on them.
+  written with the teacher and approved by hand before a run leans on them;
+  `python3 -m nca_lm.distill facts` is how the teacher proposes one, each
+  proposal checked before it is put to you (every accepted form in its own
+  statement, no rejected form in it, the verifier reading the statement as
+  food for its question) and what was refused written down with its
+  reasons.
 - **Calibration as food** (`rlvr_step(calibration_weight=…)`, a model with
   decision heads): the verifier's verdict is also taught to the `right`
   head, as a Brier score on the confidence the field stated while answering
@@ -287,10 +292,15 @@ python3 -m nca_lm.distill answers --questions data/distill/questions.jsonl \
 python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \
     --journal data/distill/answers.journal.jsonl --vocab 32768 \
     --out-dir data/distill/garden
-python3 train.py --tokenizer data/distill/garden/tokenizer.json \
+python3 train.py --tokenizer data/distill/garden/tokenizer.json --zero-init-rule \
+    --band-readout --band-sampling uniform --multi-depth 8,16,32 --seq-len 1024 \
     --band-garden 8=data/distill/garden/tier8 --band-garden 16=data/distill/garden/tier16 \
-    --band-garden 32=data/distill/garden/tier32 --band-garden 64=data/distill/garden/tier64 \
-    --band-garden 128=data/distill/garden/tier128 --multi-depth 8,16,32,64,128 ...
+    --band-garden 32=data/distill/garden/tier32 --shards-dir data/distill/garden/tier32 \
+    --val-shards-dir data/distill/garden/tier32/holdout --out model.pt ...
+python3 -m nca_lm.distill dial --model model.pt --garden data/distill/garden \
+    --questions data/distill/questions.jsonl --journal data/distill/answers.journal.jsonl
+python3 -m nca_lm.distill facts --out data/distill/facts.proposed.jsonl \
+    --journal data/distill/facts.journal.jsonl
 ```
 
 The teacher writes questions across 25 domains, answers each at five
@@ -325,6 +335,42 @@ every budget that left room to answer (all 1,100 or 2,200 tokens spent
 before the first word), and at high it finished 11 of 24 long answers. Low
 was the more reliable setting *and* the cheaper one. About 3,500 completion
 tokens and 45 seconds a question at 78 tokens/s.
+
+**The dial on the teacher's tiers** is where the synthetic corpus meets
+real text, and the first thing it met was the size of the garden. The
+first ninety questions the teacher had answered (81 to learn from, 9 held
+out) make gardens of 4.3K tokens at one sentence, 7.2K at two or three,
+15K at a paragraph, 43K thorough and 94K complete; the synthetic corpus
+the dial above was measured on holds 471K in its one-sentence tier alone.
+At 1024-token windows (so that a whole answer fits, up to the thorough
+tier) that is four training windows for the shortest band:
+
+- **One band alone memorises in a hundred steps and generalises to
+  nothing.** T=8 on the one-sentence garden fits it to a loss of 2.15 by
+  step 98 while its holdout perplexity goes from 1,340 at step 71 to 1.5
+  million at step 131 and off the cap by step 198: runaways on text it
+  has not seen.
+- **Three bands with the steps to spare fit the training set and hold out
+  at the cap.** Train loss down to 1.49 by step 4,000; every band's holdout
+  at 4.8×10^8, the display cap, from step 3,200 on.
+- **Five octaves from scratch need the identity start.** Without
+  `--zero-init-rule`, T=128 is NaN at init at this width, the score is
+  NaN, and patience ran out at epoch 8 (it now waits for a finite score).
+  With it every band is finite from step 0 and learns, and at batch 4 the
+  two deepest bands still blow up and recover: epoch losses of 10^9–10^20
+  at learning rates of 3e-4 and 1e-4, and NaNs with the gradient tail off.
+- **Growing the bands in the measured order does not get past it here.**
+  A rule trained at T=8 alone is not settled at 16 or 32 (on it T=16
+  never reads below 3,000 and T=32 sits at the cap), so the fine-tune
+  meets the same wall from its first step.
+
+`distill dial` is the probe: each held-out question at every depth,
+greedily and until the block ends, an answer cut after twice its tier's
+taught length and then counted as never having ended, and what it said
+graded against every tier beside the teacher's own answers to the same
+questions. On the three-band model at its best checkpoint (holdout
+perplexity 1,800 at T=8) it says nothing at T=8 and strings of commas at
+T=16 and T=32, which is what those numbers mean.
 
 **Talking to it** (`chat.py`, `nca_lm/conversation.py`): a model-agnostic
 driver over a rolling context window. Each turn renders the transcript,
@@ -646,8 +692,9 @@ reboots.
 - `nca_lm/tiers.py`, `nca_lm/tier_probe.py` — the synthetic tier corpus and
   the dial read back
 - `nca_lm/teacher.py`, `nca_lm/distill.py`, `nca_lm/chatml.py` — a local
-  teacher behind a journal, tiered answers distilled from it, the block
-  format they are written in
+  teacher behind a journal; its questions, tiered answers, gardens with the
+  student's own tokenizer, the dial read back and a proposed fact set; the
+  block format they are written in
 - `nca_lm/conversation.py`, `chat.py` — the rolling-window chat driver and
   its CLI
 - `train.py` — training loop (`--corpus books|code`, `--arch`,
@@ -666,7 +713,7 @@ reboots.
 - `tsweep.py`, `depth_analysis.py`, `plot_tsweep.py` — settling-depth
   sweeps, band analysis and the figures
 - `viz.py` — field-dynamics plot + generated sample
-- `nca_lm/tests/` — 630 unit tests across all of the above, including an
+- `nca_lm/tests/` — 643 unit tests across all of the above, including an
   end-to-end run on CPU: toy harvest → tokenizer → garden → trainer →
   checkpoint
 
@@ -716,9 +763,11 @@ anything seen in training read 24–31, the same range as the first thousand.
 More context helps a little out to about 2K and stops helping after that.
 
 **Conversation.** The mold can be talked to (`chat.py`), and a local teacher
-can be distilled into length tiers. But nothing above toy scale has been
-taught on those tiers yet, the dial is a direction rather than a result (see
-above), and the field still does not bind a question to its answer. The
+can be distilled into length tiers. On the teacher's own tiers the dial has
+not got past the size of the garden: the first ninety questions give the
+one-sentence band four training windows, and a field that fits them holds
+out at the cap. The dial is a direction rather than a result (see above),
+and the field still does not bind a question to its answer. The
 decision heads are the one piece that is measured and works: a cell knows
 when it is likely to be wrong.
 
@@ -728,9 +777,12 @@ when it is likely to be wrong.
   the correctness battery exist and are tested; none has been run above toy
   scale on a model that can already bind a task.
 - **The dial on real answers.** A readout per band gives the bands different
-  policies on the synthetic corpus; the open parts are a stop the deep band
-  can hit after exactly its k-th sentence, and content. The distilled tiers
-  (`nca_lm.distill`) are the place to test both.
+  policies on the synthetic corpus, and on the teacher's tiers the first
+  wall is data: the one-sentence tier needs to be about a hundred times
+  larger than ninety questions make it (nine thousand questions would match
+  the synthetic corpus's 471K tokens, and one-sentence answers are the
+  cheapest tier to ask for). Past that the open parts are the same: a stop
+  the deep band can hit after exactly its k-th sentence, and content.
 - **Food for calibrated rightness, above toy scale.** `rlvr_step` can score
   the field's stated confidence against the verifier's verdict, and the
   `right` head is a measured, calibrated signal; the two have only met in a
