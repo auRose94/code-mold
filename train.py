@@ -948,6 +948,13 @@ def train(args):
         # every epoch the same way, and the mid-flight points already use it.
         epoch_batches = (math.ceil(args.epoch_eval_windows / args.batch)
                          if args.epoch_eval_windows else None)
+        if epoch_batches is None:
+            # Said out loud, because the whole holdout can take half an hour
+            # at three depths with nothing written: a log that has gone
+            # quiet is not a run that has stalled.
+            print(f"  epoch done: scoring the whole holdout at "
+                  f"{len(depth_list)} depth(s) before the epoch line",
+                  flush=True)
         vals = [evaluate(d, epoch_batches,
                         band_loader(d, True) if epoch_batches else band_vdls.get(d))
                 for d in depth_list]
