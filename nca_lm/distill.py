@@ -1,6 +1,6 @@
 """Distil a tiered conversation set from the local teacher.
 
-Three stages, each resumable through a journal:
+Four stages; the first three resume through a journal:
 
     questions   the teacher writes questions across a list of domains
     answers     every question is answered at every tier: one sentence, two
@@ -8,6 +8,8 @@ Three stages, each resumable through a journal:
                 one the teacher can give
     garden      each tier's question-answer pairs become a garden, so that
                 ``train.py --band-garden`` teaches band d on tier d
+    dial        the student is asked each held-out question at every depth,
+                and what it says is graded against every tier
 
 The student never sees what named the tier. The length instruction reaches
 the teacher as a system message and is dropped from the student's document,
@@ -23,13 +25,18 @@ answering, and runs past the budget.
         --journal data/distill/answers.journal.jsonl --limit 2000
     python3 -m nca_lm.distill garden --questions data/distill/questions.jsonl \\
         --journal data/distill/answers.journal.jsonl --out-dir data/distill/garden
+    python3 -m nca_lm.distill dial --model model.pt --garden data/distill/garden \\
+        --questions data/distill/questions.jsonl \\
+        --journal data/distill/answers.journal.jsonl
 """
 
 import argparse
 import json
+import math
 import os
 import random
 import re
+import statistics
 import sys
 from dataclasses import dataclass
 
@@ -387,6 +394,164 @@ def student_tokenizer(journal, questions_path: str, bands=None,
     return tokenizer
 
 
+# --- stage: dial -----------------------------------------------------------
+
+
+def nearest_tier(words: int, centers: dict) -> str:
+    """The tier whose taught median length (in words) is nearest ``words``,
+    as a ratio: thirty words is as near a tier centred on twenty as one
+    centred on forty-five. Nothing said is nearest nothing."""
+    if words <= 0:
+        return ""
+    return min(centers, key=lambda name: abs(math.log(words) - math.log(centers[name])))
+
+
+def dial_report(answers: list, tiers: dict, centers: dict) -> dict:
+    """What was said at each depth.
+
+    ``answers`` holds one ``{"depth", "text", "ended"}`` a question
+    (``ended``: the turn closed itself and was not cut by the token
+    budget), ``tiers`` maps each depth to the tier its band was taught,
+    and ``centers`` is each tier's taught median in words. An answer
+    *serves* a tier when it passes that tier's grade, and is *nearest* the
+    tier whose taught length it is closest to. ``own`` is the share that
+    ended and serve their own tier: an answer that never ended is no hit,
+    whatever it had said by then."""
+    names = [t.name for t in tiers.values()]
+    depths = {}
+    for depth, tier in tiers.items():
+        rows = [a for a in answers if a["depth"] == depth]
+        if not rows:
+            continue
+
+        def share(test, rows=rows):
+            return sum(test(a) for a in rows) / len(rows)
+
+        counts = [word_count(a["text"]) for a in rows]
+        near = {name: share(lambda a, name=name:
+                            nearest_tier(word_count(a["text"]), centers) == name)
+                for name in names}
+        depths[str(depth)] = {
+            "asked": len(rows),
+            "ended": share(lambda a: a["ended"]),
+            "words": statistics.median(counts),
+            "words_range": [min(counts), max(counts)],
+            "sentences": statistics.median(sentence_count(a["text"]) for a in rows),
+            "serves": {t.name: share(lambda a, t=t: not grade(a["text"], t))
+                       for t in tiers.values()},
+            "nearest": near,
+            "own": share(lambda a, tier=tier: a["ended"] and not grade(a["text"], tier)),
+            "nearest_own": near[tier.name],
+        }
+    out = {"depths": depths}
+    for name in ("own", "nearest_own"):
+        out[name] = (sum(d[name] for d in depths.values()) / len(depths)
+                     if depths else 0.0)
+    return out
+
+
+def dial_table(report: dict, label: str) -> str:
+    """A report as text: a row a depth, then what each row serves and what
+    it is nearest, as shares of the row."""
+    depths = report["depths"]
+    if not depths:
+        return f"{label}: nothing was asked"
+    lines = [f"{label}: ended and serving its own tier {report['own']:.0%}, "
+             f"nearest its own {report['nearest_own']:.0%}"]
+    lines.append(f"  {'depth':<8}{'ended':>7}  {'words median (range)':<20}{'sent':>5}"
+                 f"{'own':>6}{'near':>6}")
+    for depth, d in depths.items():
+        words = f"{d['words']:.0f} ({d['words_range'][0]}-{d['words_range'][1]})"
+        lines.append(f"  T{depth:<7}{d['ended']:>7.0%}  {words:<20}"
+                     f"{d['sentences']:>5.0f}{d['own']:>6.0%}{d['nearest_own']:>6.0%}")
+    first = next(iter(depths.values()))
+    names = list(first["serves"])
+    for title, key in (("serves: passes the tier's grade", "serves"),
+                       ("nearest: closest to the tier's taught length", "nearest")):
+        lines.append(f"  {title}")
+        lines.append(f"  {'depth':<8}"
+                     + "".join(f"{name.split('-')[0]:>11}" for name in names))
+        for depth, d in depths.items():
+            lines.append(f"  T{depth:<7}"
+                         + "".join(f"{d[key][name]:>11.0%}" for name in names))
+    return "\n".join(lines)
+
+
+def stage_dial(model_path: str, garden_dir: str, questions_path: str, journal,
+               bands=None, split: str = "holdout", limit: int | None = None,
+               runway: float = 2.0, device: str = "auto", log=print,
+               generate=None) -> dict:
+    """Ask the student each question of the garden's ``split`` at every
+    depth, greedily and until the block ends, and grade what it says
+    against every tier; the teacher's own answers to the same questions are
+    graded beside them.
+
+    An answer is cut after ``runway`` times its tier's taught median, in
+    the student's tokens, and then counts as never having ended.
+    ``generate(prompt_ids, depth, max_new) -> (new ids, ended)`` stands in
+    for the model."""
+    from nca_lm import chatml
+    from nca_lm.conversation import render
+    from tokenizers import Tokenizer
+    log = log or (lambda *_: None)
+    with open(os.path.join(garden_dir, "garden.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    tiers = {int(b): next(t for t in TIERS if t.name == info["name"])
+             for b, info in sorted(manifest["tiers"].items(), key=lambda kv: int(kv[0]))}
+    if bands:
+        tiers = {b: t for b, t in tiers.items() if b in bands}
+    tokenizer = Tokenizer.from_file(os.path.join(garden_dir, "tokenizer.json"))
+    questions = {r["id"]: r["question"] for r in load_questions(questions_path)}
+    holdout = sorted(manifest["holdout_questions"])
+    taught = [qid for qid in questions if qid not in holdout
+              and answers_for(journal, qid, list(tiers.values()))]
+    asked = holdout if split == "holdout" else taught
+    if limit is not None:
+        asked = asked[:limit]
+    # what each tier taught, on the questions it taught: its median answer,
+    # in words and in the student's tokens
+    centers, budget = {}, {}
+    for depth, tier in tiers.items():
+        said = [best_answer(journal, qid, tier) for qid in taught]
+        centers[tier.name] = statistics.median(word_count(text) for text in said)
+        budget[depth] = max(64, round(runway * statistics.median(
+            len(tokenizer.encode(text, add_special_tokens=False).ids) for text in said)))
+    if generate is None:
+        import torch
+        from generate import load_model
+        model, tokenizer = load_model(
+            model_path, device=("cuda" if device == "auto" and torch.cuda.is_available()
+                                else "cpu" if device == "auto" else device),
+            tokenizer_path=os.path.join(garden_dir, "tokenizer.json"))
+        stops, place = chatml.stop_ids(tokenizer), next(model.parameters()).device
+
+        def generate(prompt_ids, depth, max_new):
+            out = model.generate(
+                torch.tensor([prompt_ids], device=place), max_new_tokens=max_new,
+                temperature=0.0, top_k=None, repetition_penalty=1.0, seed=0,
+                steps=depth, stop_ids=stops)[0, len(prompt_ids):].tolist()
+            end = next((i for i, t in enumerate(out) if t in stops), len(out))
+            return out[:end], end < len(out)
+    student, teacher = [], []
+    for qid in asked:
+        prompt = render([{"role": "user", "content": questions[qid]}], tokenizer,
+                        add_generation_prompt=True, style="chatml")
+        for depth, tier in tiers.items():
+            ids, ended = generate(prompt, depth, budget[depth])
+            student.append({"question": qid, "depth": depth, "ended": ended,
+                            "tokens": len(ids),
+                            "text": tokenizer.decode(ids, skip_special_tokens=True).strip()})
+            teacher.append({"question": qid, "depth": depth, "ended": True,
+                            "text": best_answer(journal, qid, tier)})
+        log(f"dial: {len(student) // len(tiers)}/{len(asked)} questions asked "
+            f"at {len(tiers)} depths")
+    return {"model": model_path, "garden": garden_dir, "split": split,
+            "questions": len(asked), "runway": runway, "budget": budget,
+            "centers": centers, "answers": student,
+            "student": dial_report(student, tiers, centers),
+            "teacher": dial_report(teacher, tiers, centers)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="stage", required=True)
@@ -415,6 +580,19 @@ def main():
     g.add_argument("--holdout-share", type=float, default=0.05)
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--shard-tokens", type=int, default=262144)
+    d = sub.add_parser("dial")
+    d.add_argument("--model", required=True)
+    d.add_argument("--garden", required=True)
+    d.add_argument("--questions", required=True)
+    d.add_argument("--journal", required=True)
+    d.add_argument("--bands", default=None, help="only these depths (default: the garden's)")
+    d.add_argument("--split", choices=("holdout", "train"), default="holdout")
+    d.add_argument("--limit", type=int, default=None)
+    d.add_argument("--runway", type=float, default=2.0,
+                   help="cut an answer after this many times its tier's taught "
+                        "median, in tokens (default 2)")
+    d.add_argument("--device", default="auto")
+    d.add_argument("--json", default=None, help="write the whole report here")
     args = ap.parse_args()
 
     from nca_lm import teacher
@@ -426,6 +604,16 @@ def main():
     elif args.stage == "answers":
         stage_answers(args.questions, teacher.Journal(args.journal), args.model,
                       bands=bands, limit=args.limit)
+    elif args.stage == "dial":
+        report = stage_dial(args.model, args.garden, args.questions,
+                            teacher.Journal(args.journal), bands=bands,
+                            split=args.split, limit=args.limit, runway=args.runway,
+                            device=args.device)
+        print(dial_table(report["teacher"], "teacher"))
+        print(dial_table(report["student"], f"student ({args.split})"))
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=1, ensure_ascii=False)
     else:
         journal = teacher.Journal(args.journal)
         if args.tokenizer:

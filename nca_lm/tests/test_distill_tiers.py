@@ -232,3 +232,83 @@ def test_a_tokenizer_may_keep_the_default_behaviour_and_open_with_its_own_specia
                              special_tokens=(*SPECIAL_TOKENS, "<|x|>"))
     assert opened.token_to_id("<|x|>") is not None
     assert opened.get_vocab_size() >= plain.get_vocab_size()
+
+
+def test_nearest_tier_is_a_ratio_not_a_difference():
+    centers = {"short": 20, "long": 45}
+    assert distill.nearest_tier(29, centers) == "short"
+    assert distill.nearest_tier(31, centers) == "long"
+    assert distill.nearest_tier(0, centers) == ""
+
+
+def test_a_dial_report_counts_what_ended_and_serves_its_own_tier():
+    tiers = {8: distill.TIERS[0], 16: distill.TIERS[1], 32: distill.TIERS[2]}
+    centers = {t.name: n for t, n in zip(tiers.values(), (20, 50, 130))}
+    one = "Air scatters blue light more than red."
+    two = one + " This is called Rayleigh scattering."
+    paragraph = "word " * 59 + "end."  # 60 words, and never ended
+    answers = [{"depth": 8, "text": one, "ended": True},
+               {"depth": 8, "text": two, "ended": True},
+               {"depth": 8, "text": "", "ended": False},
+               {"depth": 16, "text": two, "ended": True},
+               {"depth": 32, "text": paragraph, "ended": False}]
+    report = distill.dial_report(answers, tiers, centers)
+    eight, sixteen, thirty_two = (report["depths"][str(d)] for d in (8, 16, 32))
+    assert eight["asked"] == 3 and eight["ended"] == pytest.approx(2 / 3)
+    assert eight["words"] == 7 and eight["words_range"] == [0, 12]
+    assert eight["serves"] == {"one-sentence": pytest.approx(1 / 3),
+                               "two-or-three-sentences": pytest.approx(1 / 3),
+                               "paragraph": 0.0}
+    # the two-sentence answer reads as the shortest tier by length alone
+    assert eight["nearest"]["one-sentence"] == pytest.approx(2 / 3)
+    assert sixteen["own"] == 1.0 and sixteen["nearest_own"] == 0.0
+    # passing the grade is not enough: the turn never ended
+    assert thirty_two["serves"]["paragraph"] == 1.0 and thirty_two["own"] == 0.0
+    assert report["own"] == pytest.approx((1 / 3 + 1 + 0) / 3)
+    assert report["nearest_own"] == pytest.approx(2 / 9)
+    table = distill.dial_table(report, "student")
+    assert "T8      " in table and "  T32      " in table
+    assert "serves: passes the tier's grade" in table
+    assert distill.dial_table(report | {"depths": {}}, "nobody") == "nobody: nothing was asked"
+
+
+def test_the_dial_asks_each_question_at_every_depth_and_grades_it(tmp_path):
+    from tokenizers import Tokenizer
+    path = _questions(tmp_path)
+    journal = teacher.Journal(str(tmp_path / "answers.jsonl"))
+    distill.stage_answers(path, journal, model="m", log=None, ask=_Scripted({}))
+    out = str(tmp_path / "garden")
+    manifest = distill.stage_garden(journal, out, distill.student_tokenizer(
+        journal, path, log=None), path, holdout_share=0.5, log=lambda *_: None)
+    tok = Tokenizer.from_file(os.path.join(out, "tokenizer.json"))
+    said = {8: _answer(1), 16: _answer(2), 32: _answer(6)}
+    asked_with = []
+
+    def generate(prompt, depth, max_new):
+        asked_with.append((list(prompt), depth, max_new))
+        ended = depth != 32  # the paragraph runs on and is cut
+        return tok.encode(said.get(depth, " "), add_special_tokens=False).ids, ended
+
+    report = distill.stage_dial("unused", out, path, journal, generate=generate, log=None)
+    holdout_id = manifest["holdout_questions"][0]
+    assert report["questions"] == 1 and report["split"] == "holdout"
+    assert [a["question"] for a in report["answers"]] == [holdout_id] * 5
+    prompt = chatml.turn_ids([{"role": "user", "content":
+                               next(r["question"] for r in distill.load_questions(path)
+                                    if r["id"] == holdout_id)}], tok,
+                             add_generation_prompt=True)
+    assert asked_with[0] == (prompt, 8, report["budget"][8])
+    assert [depth for _, depth, _ in asked_with] == [8, 16, 32, 64, 128]
+    # the runway is twice what the tier taught, never under 64 tokens
+    taught = len(tok.encode(_answer(32), add_special_tokens=False).ids)
+    assert report["budget"][64] == 2 * taught and report["budget"][8] == 64
+    student = report["student"]["depths"]
+    assert [student[str(d)]["own"] for d in (8, 16, 32, 64, 128)] == [1, 1, 0, 0, 0]
+    assert report["student"]["own"] == pytest.approx(0.4)
+    assert report["teacher"]["own"] == 1.0  # they were kept for passing
+    assert report["teacher"]["depths"]["128"]["words"] == 600
+    # the questions it was taught on can be asked too
+    trained = distill.stage_dial("unused", out, path, journal, split="train",
+                                 generate=generate, log=None)
+    assert trained["split"] == "train" and trained["questions"] == 1
+    assert trained["answers"][0]["question"] != holdout_id
